@@ -1,0 +1,34 @@
+{
+  "name": "@pgliven/core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Core canonical encoding, HKDF Watch Tickets, and patch engine for PGLiven",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test"
+  },
+  "homepage": "https://github.com/pgliven/pgliven",
+  "bugs": {
+    "url": "https://github.com/pgliven/pgliven/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pgliven/pgliven.git",
+    "directory": "packages/core"
+  }
+}

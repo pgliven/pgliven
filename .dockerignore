@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+.turbo
+.next
+node_modules
+apps
+packages
+server/target
+*.log
+*.tsbuildinfo

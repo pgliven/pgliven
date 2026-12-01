@@ -1,0 +1,48 @@
+{
+  "name": "@pgliven/drizzle",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Drizzle ORM adapter for PGLiven live SQL queries",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@pgliven/core": "workspace:*",
+    "@pgliven/pg": "workspace:*"
+  },
+  "peerDependencies": {
+    "drizzle-orm": ">=0.30.0",
+    "pg": "^8.11.0"
+  },
+  "devDependencies": {
+    "@pgliven/client": "workspace:*",
+    "@types/pg": "^8.11.10",
+    "drizzle-orm": "^0.41.0",
+    "pg": "^8.13.1"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test"
+  },
+  "homepage": "https://github.com/pgliven/pgliven",
+  "bugs": {
+    "url": "https://github.com/pgliven/pgliven/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pgliven/pgliven.git",
+    "directory": "packages/drizzle"
+  }
+}

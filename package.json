@@ -1,0 +1,20 @@
+{
+  "name": "pgliven-monorepo",
+  "private": true,
+  "packageManager": "pnpm@10.12.1",
+  "scripts": {
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "dev:js": "turbo run dev",
+    "dev:server": "cargo run --manifest-path server/Cargo.toml -- serve",
+    "test:server": "cargo test --manifest-path server/Cargo.toml",
+    "check:server": "cargo check --manifest-path server/Cargo.toml",
+    "db:up": "docker compose up -d --wait",
+    "db:down": "docker compose down"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,500 @@
+import { BRAND } from "./brand.js";
+import type { RlsContext, TicketPayload } from "./protocol.js";
+
+const TICKET_VERSION = "v1";
+const HKDF_INFO = new TextEncoder().encode("pgliven-ticket-v1");
+const SALT_LEN = 16;
+const NONCE_LEN = 12;
+const DEFAULT_TTL_SECS = 900;
+const DEFAULT_MAX_TTL_SECS = 3600;
+const DEFAULT_MAX_SESSION_AGE_SECS = 86_400;
+const DEFAULT_RENEW_GRACE_SECS = 300;
+/** Keep minted tickets safely under the Rust server's 64 KiB WebSocket frame cap. */
+const MAX_TICKET_BYTES = 56 * 1024;
+
+export interface PGLivenServerConfig {
+  /** Base URL of the PGLiven server (defaults to `process.env.PGLIVEN_URL` or `"http://127.0.0.1:4400"`). */
+  url?: string;
+  /**
+   * Ticket encryption keys. Defaults to `process.env.PGLIVEN_TICKET_KEYS` or `process.env.PGLIVEN_SECRET`.
+   * Accepts `"kid:secret,oldKid:oldSecret"`, a single secret string, or `{ [kid]: secret }`.
+   */
+  ticketKeys?: string | Record<string, string>;
+  /** Admin secret sent in `x-pgliven-secret` header (defaults to `process.env.PGLIVEN_ADMIN_SECRET` or `process.env.PGLIVEN_SECRET`). */
+  adminSecret?: string;
+  /** Default ticket lifetime in seconds (default 900 = 15 min). */
+  defaultTtlSecs?: number;
+  /** Hard upper bound on a single ticket lifetime in seconds (default 3600 = 1 hour). */
+  maxTtlSecs?: number;
+  /**
+   * Hard upper bound on total renewal session age (`now - orig_iat`, default 86400 = 24 hours).
+   * Matches the Rust server's `PGLIVEN_MAX_SESSION_AGE_SECS` so revocations can never be outlived.
+   */
+  maxSessionAgeSecs?: number;
+  /** Maximum seconds past `exp` a ticket is still eligible for `renew()` (default 300 = 5 min). */
+  maxRenewGraceSecs?: number;
+  /** Optional custom `fetch` implementation. */
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface CreateTicketInput {
+  sql: string;
+  params: Array<string | null>;
+  pk: string[];
+  hash?: string;
+  rls?: RlsContext;
+  tags?: string[];
+  ttlSecs?: number;
+  origIat?: number;
+}
+
+export interface CreatedTicket {
+  token: string;
+  /** Expiry Unix timestamp in milliseconds. */
+  expiresAt: number;
+}
+
+export interface PokeOptions {
+  /** Serverless lifecycle hook (Next.js `after()`, Cloudflare `ctx.waitUntil()`, Vercel `waitUntil`). */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  /** Request timeout in milliseconds (default 1500ms). */
+  timeoutMs?: number;
+}
+
+export interface RenewOptions {
+  ttlSecs?: number;
+  tags?: string[];
+  rls?: RlsContext;
+  /**
+   * Optional authorization guard invoked with the decrypted ticket payload before minting a renewal.
+   * Return `false` (or throw) to reject renewal for a kicked/unauthorized user.
+   */
+  authorize?: (payload: TicketPayload) => boolean | Promise<boolean>;
+  /** Override max seconds past expiry allowed for renewal (default 300s). */
+  maxExpiredGraceSecs?: number;
+}
+
+function readEnv(name: string): string | undefined {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return proc?.env?.[name]?.trim() || undefined;
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(str: string): Uint8Array {
+  const padded =
+    str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export function parseTicketKeys(
+  spec: string | Record<string, string>,
+  options?: { treatStringAsSingleSecret?: boolean },
+): { primaryKid: string; keys: Map<string, Uint8Array> } {
+  const keys = new Map<string, Uint8Array>();
+  const enc = new TextEncoder();
+  let primaryKid = "";
+
+  if (typeof spec === "string") {
+    const trimmed = spec.trim();
+    if (!trimmed) {
+      throw new Error("ticketKeys must not be empty");
+    }
+    if (!options?.treatStringAsSingleSecret && trimmed.includes(":")) {
+      for (const entry of trimmed
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        const colon = entry.indexOf(":");
+        if (colon <= 0) {
+          throw new Error(`Invalid ticket key entry '${entry}'; expected 'kid:secret'`);
+        }
+        const kid = entry.slice(0, colon).trim();
+        const secret = entry.slice(colon + 1).trim();
+        if (!kid || secret.length < 16) {
+          throw new Error("Ticket key kid must be non-empty and secret at least 16 bytes");
+        }
+        if (keys.has(kid)) {
+          throw new Error(`Duplicate ticket key id '${kid}'`);
+        }
+        if (!primaryKid) primaryKid = kid;
+        keys.set(kid, enc.encode(secret));
+      }
+    } else {
+      if (trimmed.length < 16) {
+        throw new Error("Ticket secret must be at least 16 bytes");
+      }
+      primaryKid = "default";
+      keys.set("default", enc.encode(trimmed));
+    }
+  } else {
+    for (const [kid, secret] of Object.entries(spec)) {
+      if (!kid || secret.length < 16) {
+        throw new Error("Ticket key kid must be non-empty and secret at least 16 bytes");
+      }
+      if (!primaryKid) primaryKid = kid;
+      keys.set(kid, enc.encode(secret));
+    }
+  }
+
+  if (!primaryKid) {
+    throw new Error("At least one ticket key is required");
+  }
+  return { primaryKid, keys };
+}
+
+async function deriveAesKey(masterBytes: Uint8Array, salt: Uint8Array): Promise<CryptoKey> {
+  const hkdfKey = await crypto.subtle.importKey(
+    "raw",
+    masterBytes as BufferSource,
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: salt as BufferSource,
+      info: HKDF_INFO as BufferSource,
+    },
+    hkdfKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/**
+ * Encrypts a `TicketPayload` using HKDF-SHA256 per-ticket subkey derivation + AES-256-GCM.
+ * Format: `v1.<kid>.<salt_b64url>.<nonce_b64url>.<ciphertext_b64url>`
+ */
+export async function encryptTicket(
+  payload: TicketPayload,
+  primaryKid: string,
+  masterBytes: Uint8Array,
+): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
+  const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
+  const aesKey = await deriveAesKey(masterBytes, salt);
+  const aad = new TextEncoder().encode(`${TICKET_VERSION}.${primaryKid}`);
+  const plaintext = new TextEncoder().encode(JSON.stringify(payload));
+
+  const ciphertextBuf = await crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: nonce as BufferSource,
+      additionalData: aad as BufferSource,
+    },
+    aesKey,
+    plaintext as BufferSource,
+  );
+
+  const token = [
+    TICKET_VERSION,
+    primaryKid,
+    toBase64Url(salt),
+    toBase64Url(nonce),
+    toBase64Url(new Uint8Array(ciphertextBuf)),
+  ].join(".");
+
+  if (token.length > MAX_TICKET_BYTES) {
+    throw new Error(
+      `Minted live ticket (${token.length} bytes) exceeds maximum safe WebSocket frame size (${MAX_TICKET_BYTES} bytes). Reduce query/parameter size (e.g. avoid huge IN lists).`,
+    );
+  }
+  return token;
+}
+
+/**
+ * Decrypts and verifies a PGLiven ticket token (used by `renew()` and tests).
+ */
+export async function decryptTicket(
+  token: string,
+  keys: Map<string, Uint8Array>,
+  opts?: {
+    nowUnix?: number;
+    maxTtlSecs?: number;
+    maxSessionAgeSecs?: number;
+    maxExpiredGraceSecs?: number;
+  },
+): Promise<TicketPayload> {
+  const parts = token.split(".");
+  if (parts.length !== 5) {
+    throw new Error("Malformed ticket format");
+  }
+  const [ver, kid, saltB64, nonceB64, ctB64] = parts;
+  if (ver !== TICKET_VERSION) {
+    throw new Error(`Unsupported ticket version '${ver}'`);
+  }
+  const master = keys.get(kid);
+  if (!master) {
+    throw new Error(`Unknown ticket key id '${kid}'`);
+  }
+  const salt = fromBase64Url(saltB64);
+  const nonce = fromBase64Url(nonceB64);
+  const ciphertext = fromBase64Url(ctB64);
+  if (salt.length !== SALT_LEN || nonce.length !== NONCE_LEN) {
+    throw new Error("Malformed ticket salt or nonce");
+  }
+
+  const aesKey = await deriveAesKey(master, salt);
+  const aad = new TextEncoder().encode(`${TICKET_VERSION}.${kid}`);
+  const plaintextBuf = await crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: nonce as BufferSource,
+      additionalData: aad as BufferSource,
+    },
+    aesKey,
+    ciphertext as BufferSource,
+  );
+
+  const payload = JSON.parse(new TextDecoder().decode(plaintextBuf)) as TicketPayload;
+  const now = opts?.nowUnix ?? Math.floor(Date.now() / 1000);
+  const maxTtl = opts?.maxTtlSecs ?? DEFAULT_MAX_TTL_SECS;
+  const maxSessionAge = Math.max(maxTtl, opts?.maxSessionAgeSecs ?? DEFAULT_MAX_SESSION_AGE_SECS);
+  const grace = Math.max(0, Math.floor(opts?.maxExpiredGraceSecs ?? 0));
+
+  if (payload.exp + grace <= now) {
+    throw new Error("Ticket expired");
+  }
+  if (payload.iat > now + 60) {
+    throw new Error("Ticket issued in the future");
+  }
+  if (payload.orig_iat !== undefined && payload.orig_iat > payload.iat + 60) {
+    throw new Error("Ticket orig_iat is invalid");
+  }
+  if (payload.exp <= payload.iat || payload.exp - payload.iat > maxTtl) {
+    throw new Error(`Ticket lifetime exceeds max allowed TTL (${maxTtl}s)`);
+  }
+  const effectiveIat =
+    payload.orig_iat !== undefined ? Math.min(payload.orig_iat, payload.iat) : payload.iat;
+  if (now - effectiveIat > maxSessionAge) {
+    throw new Error(`Ticket session exceeded max age (${maxSessionAge}s)`);
+  }
+  return payload;
+}
+
+export interface PGLivenServerClient {
+  readonly url: string;
+  createTicket(input: CreateTicketInput): Promise<string>;
+  createTicketWithMeta(input: CreateTicketInput): Promise<CreatedTicket>;
+  verifyTicket(token: string, opts?: { maxExpiredGraceSecs?: number }): Promise<TicketPayload>;
+  /**
+   * Re-mints a fresh ticket for the exact same SQL query & params without re-running the DB query.
+   * Preserves `orig_iat`, enforces `maxSessionAgeSecs` (so revocations retained for at least
+   * `maxSessionAgeSecs` can never be outlived), and runs optional `authorize(payload)`.
+   */
+  renew(oldToken: string, opts?: RenewOptions): Promise<string>;
+  /** Same as `renew()`, returning `{ liveToken, expiresAt }` for accurate client scheduling. */
+  renewWithMeta(oldToken: string, opts?: RenewOptions): Promise<{ liveToken: string; expiresAt: number }>;
+  /**
+   * Non-blocking wake nudge (`POST /poke`). Safe to fire-and-forget; polling floor is always the backstop.
+   */
+  poke(opts?: PokeOptions): Promise<void>;
+  /**
+   * Durably revokes all active subscriptions matching any of `tags` (`POST /revoke`).
+   */
+  revoke(tags: string[], ttlSecs?: number): Promise<void>;
+}
+
+/**
+ * Creates a PGLiven backend server client.
+ * Reads `PGLIVEN_URL`, `PGLIVEN_TICKET_KEYS` (or `PGLIVEN_SECRET`), and `PGLIVEN_ADMIN_SECRET` (or `PGLIVEN_SECRET`)
+ * automatically from `process.env` when omitted.
+ */
+export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenServerClient {
+  const rawUrl = config.url ?? readEnv(`${BRAND.envPrefix}_URL`) ?? `http://127.0.0.1:${BRAND.defaultPort}`;
+  const baseUrl = rawUrl.replace(/\/+$/, "");
+
+  const explicitTicketKeys = config.ticketKeys ?? readEnv(`${BRAND.envPrefix}_TICKET_KEYS`);
+  const fallbackDevSecret = readEnv(`${BRAND.envPrefix}_SECRET`);
+  const ticketKeySpec = explicitTicketKeys ?? fallbackDevSecret;
+  if (!ticketKeySpec) {
+    throw new Error(
+      `Missing PGLiven ticket key: pass \`ticketKeys\` or set ${BRAND.envPrefix}_TICKET_KEYS (or ${BRAND.envPrefix}_SECRET in dev)`,
+    );
+  }
+  const cameFromSingleDevSecret = explicitTicketKeys === undefined && fallbackDevSecret !== undefined;
+
+  const adminSecret =
+    config.adminSecret ??
+    readEnv(`${BRAND.envPrefix}_ADMIN_SECRET`) ??
+    readEnv(`${BRAND.envPrefix}_SECRET`);
+  if (!adminSecret) {
+    throw new Error(
+      `Missing PGLiven admin secret: pass \`adminSecret\` or set ${BRAND.envPrefix}_ADMIN_SECRET (or ${BRAND.envPrefix}_SECRET in dev)`,
+    );
+  }
+
+  const { primaryKid, keys } = parseTicketKeys(ticketKeySpec, {
+    treatStringAsSingleSecret: cameFromSingleDevSecret,
+  });
+  const primaryKeyBytes = keys.get(primaryKid)!;
+  const maxTtlSecs = Math.max(60, Math.floor(config.maxTtlSecs ?? DEFAULT_MAX_TTL_SECS));
+  const maxSessionAgeSecs = Math.max(
+    maxTtlSecs,
+    Math.floor(config.maxSessionAgeSecs ?? DEFAULT_MAX_SESSION_AGE_SECS),
+  );
+  const defaultTtlSecs = Math.min(
+    Math.max(10, Math.floor(config.defaultTtlSecs ?? DEFAULT_TTL_SECS)),
+    maxTtlSecs,
+  );
+  const defaultRenewGraceSecs = Math.max(
+    0,
+    Math.floor(config.maxRenewGraceSecs ?? DEFAULT_RENEW_GRACE_SECS),
+  );
+  const fetchFn = config.fetch ?? globalThis.fetch;
+
+  async function createTicketWithMeta(input: CreateTicketInput): Promise<CreatedTicket> {
+    const now = Math.floor(Date.now() / 1000);
+    const rawTtl = input.ttlSecs ?? defaultTtlSecs;
+    if (!Number.isFinite(rawTtl)) {
+      throw new Error(`Invalid ttlSecs: ${String(rawTtl)}`);
+    }
+    const ttl = Math.max(10, Math.min(Math.floor(rawTtl), maxTtlSecs));
+    const exp = now + ttl;
+    const payload: TicketPayload = {
+      sql: input.sql,
+      params: input.params,
+      pk: input.pk,
+      ...(input.hash !== undefined ? { hash: input.hash } : {}),
+      ...(input.rls !== undefined ? { rls: input.rls } : {}),
+      tags: input.tags ?? [],
+      iat: now,
+      ...(input.origIat !== undefined ? { orig_iat: Math.floor(input.origIat) } : {}),
+      exp,
+    };
+    const token = await encryptTicket(payload, primaryKid, primaryKeyBytes);
+    return { token, expiresAt: exp * 1000 };
+  }
+
+  async function createTicket(input: CreateTicketInput): Promise<string> {
+    const { token } = await createTicketWithMeta(input);
+    return token;
+  }
+
+  async function verifyTicket(
+    token: string,
+    opts?: { maxExpiredGraceSecs?: number },
+  ): Promise<TicketPayload> {
+    return decryptTicket(token, keys, {
+      maxTtlSecs,
+      maxSessionAgeSecs,
+      maxExpiredGraceSecs: opts?.maxExpiredGraceSecs ?? 0,
+    });
+  }
+
+  async function renewWithMeta(
+    oldToken: string,
+    opts?: RenewOptions,
+  ): Promise<{ liveToken: string; expiresAt: number }> {
+    const grace = opts?.maxExpiredGraceSecs ?? defaultRenewGraceSecs;
+    const existing = await verifyTicket(oldToken, { maxExpiredGraceSecs: grace });
+    if (opts?.authorize) {
+      const allowed = await opts.authorize(existing);
+      if (!allowed) {
+        throw new Error("Ticket renewal unauthorized");
+      }
+    }
+    const origIat =
+      existing.orig_iat !== undefined ? Math.min(existing.orig_iat, existing.iat) : existing.iat;
+    const now = Math.floor(Date.now() / 1000);
+    if (now - origIat >= maxSessionAgeSecs) {
+      throw new Error("Ticket session exceeded max age; refetch required");
+    }
+    const remainingSessionSecs = maxSessionAgeSecs - (now - origIat);
+    const requestedTtl = opts?.ttlSecs ?? defaultTtlSecs;
+    const boundedTtl = Math.max(10, Math.min(requestedTtl, remainingSessionSecs));
+    const { token, expiresAt } = await createTicketWithMeta({
+      sql: existing.sql,
+      params: existing.params,
+      pk: existing.pk,
+      rls: opts?.rls ?? existing.rls,
+      tags: opts?.tags ?? existing.tags,
+      ttlSecs: boundedTtl,
+      origIat,
+    });
+    return { liveToken: token, expiresAt };
+  }
+
+  async function renew(oldToken: string, opts?: RenewOptions): Promise<string> {
+    const { liveToken } = await renewWithMeta(oldToken, opts);
+    return liveToken;
+  }
+
+  async function poke(opts?: PokeOptions): Promise<void> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 1500);
+    if (typeof timer === "object" && "unref" in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    const promise = fetchFn(`${baseUrl}/poke`, {
+      method: "POST",
+      headers: {
+        [BRAND.adminSecretHeader]: adminSecret!,
+      },
+      signal: controller.signal,
+    })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => clearTimeout(timer));
+
+    if (opts?.waitUntil) {
+      try {
+        opts.waitUntil(promise);
+        return;
+      } catch {
+        // E.g. Next.js `after()` called outside a request scope — fall back cleanly.
+      }
+    }
+    await promise;
+  }
+
+  async function revoke(tags: string[], ttlSecs?: number): Promise<void> {
+    if (tags.length === 0) {
+      throw new Error("revoke() requires at least one tag");
+    }
+    const minRetention = Math.max(maxSessionAgeSecs, maxTtlSecs);
+    const res = await fetchFn(`${baseUrl}/revoke`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [BRAND.adminSecretHeader]: adminSecret!,
+      },
+      body: JSON.stringify({
+        tags,
+        ttlSecs: Math.max(Math.floor(ttlSecs ?? minRetention), minRetention),
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`PGLiven revoke failed (${res.status}): ${body}`);
+    }
+  }
+
+  return {
+    url: baseUrl,
+    createTicket,
+    createTicketWithMeta,
+    verifyTicket,
+    renew,
+    renewWithMeta,
+    poke,
+    revoke,
+  };
+}

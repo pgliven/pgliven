@@ -1,0 +1,403 @@
+"use client";
+
+import {
+  createPGLivenClient,
+  getSharedPGLivenClient,
+  type LiveError,
+  type PGLivenClient,
+  type PGLivenClientOptions,
+  type RenewTokenFn,
+  type RenewTokenResult,
+  type SubscriptionStatus,
+} from "@pgliven/client";
+import {
+  hydrateEnvelope,
+  type AnyLiveQueryEnvelope,
+  type LiveQueryEnvelope,
+} from "@pgliven/core";
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+
+const PGLivenContext = createContext<PGLivenClient | null>(null);
+
+export interface PGLivenProviderProps {
+  /** Pre-constructed client OR options to create/share a browser `PGLivenClient`. */
+  client?: PGLivenClient;
+  url?: string;
+  /** Optional renewal endpoint URL (e.g. `"/api/pgliven/renew"`). Zero fetch boilerplate! */
+  renewUrl?: string;
+  renewToken?: RenewTokenFn;
+  renewIntervalMs?: number;
+  visibilityPauseMs?: number;
+  children: ReactNode;
+}
+
+/**
+ * Provides a shared `PGLivenClient` WebSocket connection to all `useLiveQuery()` hooks below it.
+ * SSR-safe: never instantiates a WebSocket during server rendering!
+ */
+export function PGLivenProvider(props: PGLivenProviderProps) {
+  const { client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs, children } = props;
+
+  if (!client && !url) {
+    throw new Error("PGLivenProvider requires either `client` or `url`");
+  }
+
+  const resolvedClient = useMemo<PGLivenClient | null>(() => {
+    if (client) return client;
+    // Never open or cache a global WebSocket client on the Node SSR server!
+    if (typeof window === "undefined") return null;
+    return getSharedPGLivenClient({
+      url: url!,
+      renewUrl,
+      renewToken,
+      renewIntervalMs,
+      visibilityPauseMs,
+    });
+  }, [client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs]);
+
+  return createElement(PGLivenContext.Provider, { value: resolvedClient }, children);
+}
+
+export function usePGLivenClient(): PGLivenClient | null {
+  return useContext(PGLivenContext);
+}
+
+export interface UseLiveQueryOptions<T> {
+  /** Initial SSR envelope returned by your Server Component or loader (zero-flash hydration). */
+  initial?: AnyLiveQueryEnvelope<T>;
+  /** Override PGLiven client (otherwise uses `<PGLivenProvider>` or `wsUrl`). */
+  client?: PGLivenClient;
+  /** Direct WebSocket URL if not using `<PGLivenProvider>`. */
+  wsUrl?: string;
+  /** Set `false` to pause fetching & subscribing (default `true`). */
+  enabled?: boolean;
+  /** Optional custom HTTP fetcher for `url` (defaults to JSON `fetch(url)`). */
+  fetcher?: (url: string, signal: AbortSignal) => Promise<AnyLiveQueryEnvelope<T>>;
+  /** Optional per-query token renewal callback. */
+  renewToken?: RenewTokenFn;
+}
+
+export interface UseLiveQueryResult<T> {
+  data: T[];
+  isLoading: boolean;
+  status: SubscriptionStatus;
+  error: LiveError | undefined;
+}
+
+async function defaultFetchEnvelope<T>(
+  url: string,
+  signal: AbortSignal,
+): Promise<LiveQueryEnvelope<T>> {
+  const res = await fetch(url, { signal, credentials: "same-origin" });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch live query (${res.status})`);
+  }
+  const raw = (await res.json()) as LiveQueryEnvelope<T>;
+  return hydrateEnvelope<T>(raw);
+}
+
+/**
+ * Subscribes a React component to a live Postgres query endpoint.
+ *
+ * - Pass `initial` from Next.js SSR / Server Components for instant first-frame rendering
+ *   and zero-byte `"subscribed"` confirmation when nothing changed during hydration.
+ * - Safe with inline `renewToken`/`fetcher` callbacks, `router.refresh()` updated `initial` props,
+ *   and React 18/19 StrictMode double-mounts.
+ * - If a ticket expires and no `renewUrl`/`renewToken` is configured, automatically refetches `url`.
+ */
+export function useLiveQuery<T = unknown>(
+  url: string | null | undefined,
+  options?: UseLiveQueryOptions<T>,
+): UseLiveQueryResult<T> {
+  const ctxClient = usePGLivenClient();
+  const enabled = options?.enabled ?? true;
+  const initial = options?.initial;
+
+  // Keep callbacks in refs so inline arrows NEVER trigger effect teardown/resubscribe loops!
+  const renewTokenRef = useRef(options?.renewToken);
+  renewTokenRef.current = options?.renewToken;
+  const fetcherRef = useRef(options?.fetcher ?? defaultFetchEnvelope);
+  fetcherRef.current = options?.fetcher ?? defaultFetchEnvelope;
+
+  const initialHydrated = useMemo(
+    () => (initial ? hydrateEnvelope<T>(initial) : undefined),
+    [initial],
+  );
+
+  const [data, setData] = useState<T[]>(() => initialHydrated?.data ?? []);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => !initialHydrated && Boolean(url) && enabled,
+  );
+  const [status, setStatus] = useState<SubscriptionStatus>("connecting");
+  const [error, setError] = useState<LiveError | undefined>(undefined);
+  const [refetchNonce, setRefetchNonce] = useState(0);
+
+  // Track which `initial.liveToken` + `url` pair we've already consumed so URL switches fetch
+  // the new URL without painting 1 stale frame of the previous tenant's rows, and reset
+  // `refetchNonce` so later `router.refresh()` updates are never ignored!
+  const [tracked, setTracked] = useState<{ token: string | undefined; url: string | null | undefined }>(
+    () => ({ token: initialHydrated?.liveToken, url }),
+  );
+  const initialToken = initialHydrated?.liveToken;
+  if (tracked.token !== initialToken || tracked.url !== url) {
+    setTracked({ token: initialToken, url });
+    setRefetchNonce(0);
+    setError(undefined);
+    if (initialHydrated && initialToken !== tracked.token) {
+      setData(initialHydrated.data);
+      setIsLoading(false);
+    } else if (url !== tracked.url) {
+      setData([]);
+      setIsLoading(Boolean(url) && enabled);
+    }
+  }
+
+  const initialUrlOnTokenRef = useRef<{ token: string | undefined; url: string | null | undefined }>({
+    token: initialToken,
+    url,
+  });
+  if (initialToken !== initialUrlOnTokenRef.current.token) {
+    initialUrlOnTokenRef.current = { token: initialToken, url };
+  }
+
+  const resolvedClient = useMemo<PGLivenClient | null>(() => {
+    if (options?.client) return options.client;
+    if (ctxClient) return ctxClient;
+    if (options?.wsUrl && typeof window !== "undefined") {
+      return getSharedPGLivenClient({ url: options.wsUrl });
+    }
+    return null;
+  }, [options?.client, ctxClient, options?.wsUrl]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    if (!resolvedClient) {
+      if (typeof window !== "undefined") {
+        setStatus("error");
+        setError({
+          code: "NO_CLIENT",
+          message: "Wrap your app in <PGLivenProvider url={...}> or pass `wsUrl` / `client`",
+        });
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const abort = new AbortController();
+    let activeUnsub: (() => void) | null = null;
+
+    function attach(env: AnyLiveQueryEnvelope<T>) {
+      if (cancelled || !resolvedClient) return;
+      const hydrated = hydrateEnvelope<T>(env);
+      setData(hydrated.data);
+      setIsLoading(false);
+
+      const renewFn = renewTokenRef.current
+        ? (oldTok: string) => renewTokenRef.current!(oldTok)
+        : undefined;
+
+      const sub = resolvedClient.subscribe<T>(hydrated, {
+        renewToken: renewFn,
+        onExpired: url
+          ? () => {
+              if (!cancelled) setRefetchNonce((n) => n + 1);
+            }
+          : undefined,
+      });
+
+      const offData = sub.onData((nextRows) => {
+        if (!cancelled) setData(nextRows);
+      });
+      const offStatus = sub.onStatus((nextStatus, nextErr) => {
+        if (!cancelled) {
+          setStatus(nextStatus);
+          setError(nextErr);
+        }
+      });
+
+      activeUnsub = () => {
+        offData();
+        offStatus();
+        sub.unsubscribe();
+      };
+    }
+
+    const useInitial =
+      refetchNonce === 0 &&
+      initialHydrated !== undefined &&
+      initialUrlOnTokenRef.current.url === url;
+
+    if (useInitial) {
+      attach(initialHydrated);
+    } else if (url) {
+      setIsLoading(true);
+      setError(undefined);
+      fetcherRef
+        .current(url, abort.signal)
+        .then((env) => attach(env))
+        .catch((err) => {
+          if (cancelled || abort.signal.aborted) return;
+          setIsLoading(false);
+          setStatus("error");
+          setError({
+            code: "FETCH_ERROR",
+            message: err instanceof Error ? err.message : "Failed to fetch query",
+          });
+        });
+    }
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+      activeUnsub?.();
+    };
+  }, [url, enabled, resolvedClient, initialToken, refetchNonce]);
+
+  return { data, isLoading, status, error };
+}
+
+/** Minimal duck-typed interface matching `@tanstack/react-query`'s `QueryClient` (zero hard dependency!). */
+export interface TanStackQueryClientLike {
+  setQueryData<T>(queryKey: readonly unknown[], updater: T | ((prev: T | undefined) => T)): unknown;
+}
+
+export interface UseLiveTanStackOptions<T> {
+  envelope: AnyLiveQueryEnvelope<T> | undefined;
+  queryClient: TanStackQueryClientLike;
+  queryKey: readonly unknown[];
+  client?: PGLivenClient;
+  wsUrl?: string;
+  enabled?: boolean;
+  /**
+   * Optional boolean OR callback returning `true` while an optimistic mutation is in flight.
+   * Incoming live server updates are **buffered** (never dropped!) and flushed into
+   * `queryClient` the moment the mutation settles.
+   */
+  isMutating?: boolean | (() => boolean);
+  renewToken?: RenewTokenFn;
+}
+
+/**
+ * First-class TanStack Query bridge: feeds live PGLiven snapshots & patches directly into
+ * `queryClient.setQueryData(queryKey, nextRows)` with zero extra HTTP refetches and
+ * safe optimistic-mutation buffering.
+ */
+export function useLiveTanStackQuery<T = unknown>(
+  options: UseLiveTanStackOptions<T>,
+): { status: SubscriptionStatus; error: LiveError | undefined } {
+  const ctxClient = usePGLivenClient();
+  const [status, setStatus] = useState<SubscriptionStatus>("connecting");
+  const [error, setError] = useState<LiveError | undefined>(undefined);
+
+  const isMutatingRef = useRef(options.isMutating);
+  isMutatingRef.current = options.isMutating;
+  const renewTokenRef = useRef(options.renewToken);
+  renewTokenRef.current = options.renewToken;
+  const queryClientRef = useRef(options.queryClient);
+  queryClientRef.current = options.queryClient;
+  const queryKeyRef = useRef(options.queryKey);
+  queryKeyRef.current = options.queryKey;
+
+  const pendingRowsRef = useRef<T[] | null>(null);
+  const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const checkMutating = () => {
+    const m = isMutatingRef.current;
+    return typeof m === "function" ? m() : Boolean(m);
+  };
+
+  const flushIfSettled = () => {
+    if (pendingRowsRef.current !== null && !checkMutating()) {
+      const toFlush = pendingRowsRef.current;
+      pendingRowsRef.current = null;
+      if (flushTimerRef.current) {
+        clearInterval(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      queryClientRef.current.setQueryData<T[]>(queryKeyRef.current, toFlush);
+    }
+  };
+
+  // Flush immediately on render/effect when caller's boolean `isMutating` flips false!
+  useEffect(() => {
+    flushIfSettled();
+  });
+
+  const resolvedClient = useMemo<PGLivenClient | null>(() => {
+    if (options.client) return options.client;
+    if (ctxClient) return ctxClient;
+    if (options.wsUrl && typeof window !== "undefined") {
+      return getSharedPGLivenClient({ url: options.wsUrl });
+    }
+    return null;
+  }, [options.client, ctxClient, options.wsUrl]);
+
+  const queryKeyHash = JSON.stringify(options.queryKey);
+  const envelopeToken = options.envelope?.liveToken;
+
+  useEffect(() => {
+    const env = options.envelope;
+    if ((options.enabled ?? true) === false || !env || !resolvedClient) return;
+
+    const renewFn = renewTokenRef.current
+      ? (oldTok: string) => renewTokenRef.current!(oldTok)
+      : undefined;
+
+    const sub = resolvedClient.subscribe<T>(env, { renewToken: renewFn });
+
+    const offData = sub.onData((nextRows) => {
+      if (checkMutating()) {
+        // Buffer latest server truth until optimistic mutation settles (never drop!).
+        pendingRowsRef.current = nextRows;
+        if (!flushTimerRef.current) {
+          flushTimerRef.current = setInterval(flushIfSettled, 25);
+        }
+        return;
+      }
+      pendingRowsRef.current = null;
+      queryClientRef.current.setQueryData<T[]>(queryKeyRef.current, nextRows);
+    });
+    const offStatus = sub.onStatus((nextStatus, nextErr) => {
+      setStatus(nextStatus);
+      setError(nextErr);
+    });
+
+    return () => {
+      offData();
+      offStatus();
+      sub.unsubscribe();
+      pendingRowsRef.current = null;
+      if (flushTimerRef.current) {
+        clearInterval(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+    };
+  }, [envelopeToken, options.enabled, resolvedClient, queryKeyHash]);
+
+  return { status, error };
+}
+
+export { createPGLivenClient, getSharedPGLivenClient };
+export type {
+  LiveError,
+  PGLivenClient,
+  PGLivenClientOptions,
+  RenewTokenFn,
+  RenewTokenResult,
+  SubscriptionStatus,
+};
+export type {
+  AnyLiveQueryEnvelope,
+  ColumnDescriptor,
+  LiveQueryEnvelope,
+  WireLiveQueryEnvelope,
+} from "@pgliven/core";

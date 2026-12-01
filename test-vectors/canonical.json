@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "description": "Shared canonical Postgres-to-JSON encoding vectors verified by both Rust (server/) and TypeScript (@pgliven/core).",
+  "vectors": [
+    {
+      "name": "basic_scalars",
+      "pg_types": ["int4", "int8", "bool", "text", "uuid", "numeric"],
+      "raw_text": ["42", "9007199254740993", "t", "hello", "550E8400-E29B-41D4-A716-446655440000", "10.50"],
+      "expected_json": [42, "9007199254740993", true, "hello", "550e8400-e29b-41d4-a716-446655440000", "10.50"]
+    },
+    {
+      "name": "nulls_and_timestamptz",
+      "pg_types": ["text", "timestamptz", "date", "timestamp"],
+      "raw_text": [null, "2026-11-27 03:45:12.123456+00", "2026-11-27", "2026-11-27 03:45:12.123456"],
+      "expected_json": [null, "2026-11-27T03:45:12.123456Z", "2026-11-27", "2026-11-27T03:45:12.123456"]
+    },
+    {
+      "name": "floats_and_small_numeric",
+      "pg_types": ["float4", "float8", "float8", "numeric", "numeric", "bytea"],
+      "raw_text": ["0.1", "100.0", "-0.0", "0.0000000001", "NaN", "\\xDEADBEEF"],
+      "expected_json": [0.1, 100, 0, "0.0000000001", "NaN", "\\xdeadbeef"]
+    },
+    {
+      "name": "special_timestamps_and_floats",
+      "pg_types": ["timestamptz", "timestamptz", "date", "float8", "float8"],
+      "raw_text": ["infinity", "-infinity", "infinity", "NaN", "-Infinity"],
+      "expected_json": ["infinity", "-infinity", "infinity", "NaN", "-Infinity"]
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "pgliven",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "CLI launcher for PGLiven — live SQL query server for pure Postgres",
+  "type": "module",
+  "bin": {
+    "pgliven": "./bin/pgliven.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "build": "node --check bin/pgliven.mjs && node --check src/index.mjs",
+    "typecheck": "node --check bin/pgliven.mjs && node --check src/index.mjs",
+    "test": "node --test"
+  },
+  "homepage": "https://github.com/pgliven/pgliven",
+  "bugs": {
+    "url": "https://github.com/pgliven/pgliven/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pgliven/pgliven.git",
+    "directory": "packages/cli"
+  }
+}

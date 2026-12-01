@@ -1,0 +1,266 @@
+import type { ColumnDescriptor } from "@pgliven/core";
+
+const SYM_IS_TABLE = Symbol.for("drizzle:IsDrizzleTable");
+const SYM_COLUMNS = Symbol.for("drizzle:Columns");
+const SYM_EXTRA_CONFIG_BUILDER = Symbol.for("drizzle:ExtraConfigBuilder");
+const SYM_TABLE_NAME = Symbol.for("drizzle:Name");
+
+/** Minimal structural shape of a Drizzle `PgColumn` entry. */
+interface DrizzleColumnLike {
+  name?: string;
+  dataType?: string;
+  columnType?: string;
+  withTimezone?: boolean;
+  primary?: boolean;
+  table?: unknown;
+}
+
+interface DrizzleJoinLike {
+  joinType?: string;
+  table?: unknown;
+}
+
+/** Minimal structural shape of a Drizzle `SELECT` query builder (`db.select().from(...)`). */
+export interface DrizzleSelectQueryLike<TResult = unknown[]> {
+  toSQL(): { sql: string; params: unknown[] };
+  config?: {
+    fields?: Record<string, unknown>;
+    joins?: DrizzleJoinLike[];
+  };
+  readonly _?: {
+    readonly result?: TResult;
+  };
+}
+
+export interface ExtractedDrizzleMeta {
+  columns: ColumnDescriptor[];
+  /** Auto-discovered positional primary key indices (both `.primaryKey()` and composite `primaryKey({ columns })`). */
+  autoPkIndices: number[];
+}
+
+function isDrizzleTable(val: unknown): val is Record<symbol, unknown> {
+  return val !== null && typeof val === "object" && (val as Record<symbol, unknown>)[SYM_IS_TABLE] === true;
+}
+
+function isDrizzleColumn(val: unknown): val is DrizzleColumnLike {
+  return (
+    val !== null &&
+    typeof val === "object" &&
+    ("columnType" in val || "dataType" in val) &&
+    "table" in val
+  );
+}
+
+function isDrizzleSqlExpr(val: unknown): val is {
+  decoder?: { mapFromDriverValue?: unknown };
+  queryChunks?: unknown;
+  getSQL?: unknown;
+} {
+  return (
+    val !== null &&
+    typeof val === "object" &&
+    ("queryChunks" in val || "decoder" in val || "getSQL" in val)
+  );
+}
+
+function inferColumnJsMode(col: DrizzleColumnLike): ColumnDescriptor["jsMode"] {
+  if (col.columnType === "PgCustomColumn") {
+    throw new Error(
+      `Column '${col.name ?? "unknown"}' uses Drizzle customType(), which is not supported in PGLiven V1 because custom JS decoders cannot run on live wire patches.`,
+    );
+  }
+  if (col.dataType === "date") {
+    // Drizzle's `timestamp()` (default: without timezone, mode: "date") interprets naive timestamps as UTC!
+    if (col.columnType === "PgTimestamp" && col.withTimezone === false) {
+      return "date_utc";
+    }
+    return "date";
+  }
+  if (col.columnType === "PgBigInt53" || col.dataType === "number") {
+    return col.columnType === "PgBigInt53" ? "number" : "default";
+  }
+  if (col.columnType === "PgBigInt64" || col.dataType === "bigint") {
+    return "bigint";
+  }
+  return "default";
+}
+
+function inferSqlExprJsMode(
+  expr: { decoder?: { mapFromDriverValue?: unknown } },
+  fieldName: string,
+): ColumnDescriptor["jsMode"] {
+  const fn = expr.decoder?.mapFromDriverValue;
+  if (!fn || fn === String || fn === Boolean) {
+    return "default";
+  }
+  if (fn === Number) {
+    return "number";
+  }
+  if (fn === BigInt) {
+    return "bigint";
+  }
+  // Drizzle's built-in noopDecoder returns its argument unchanged: detect by function name/source.
+  if (typeof fn === "function") {
+    const src = Function.prototype.toString.call(fn).replace(/\s+/g, " ");
+    if (src.includes("return value") || src.includes("=> value")) {
+      return "default";
+    }
+    throw new Error(
+      `SQL expression '${fieldName}' uses a custom .mapWith() decoder which is not supported in PGLiven V1 (supported: Number, BigInt, String, Boolean).`,
+    );
+  }
+  return "default";
+}
+
+/** Collects composite PK columns declared via `pgTable(..., (t) => [primaryKey({ columns: [...] })])`. */
+function getCompositePkColumns(table: unknown): Set<unknown> {
+  const pks = new Set<unknown>();
+  if (!table || typeof table !== "object") return pks;
+  const builder = (table as Record<symbol, unknown>)[SYM_EXTRA_CONFIG_BUILDER];
+  if (typeof builder !== "function") return pks;
+
+  try {
+    const extra = builder(table);
+    const items = Array.isArray(extra)
+      ? extra
+      : extra && typeof extra === "object"
+        ? Object.values(extra)
+        : [];
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === "object" &&
+        "columns" in item &&
+        Array.isArray((item as { columns?: unknown }).columns) &&
+        (item as { constructor?: { name?: string } }).constructor?.name === "PrimaryKeyBuilder"
+      ) {
+        for (const col of (item as { columns: unknown[] }).columns) {
+          pks.add(col);
+        }
+      }
+    }
+  } catch {
+    // Ignore custom extra-config builders that require runtime context.
+  }
+  return pks;
+}
+
+/**
+ * Walks Drizzle's `query.config.fields` tree in exact SQL projection order, producing positional
+ * `ColumnDescriptor`s:
+ * - Expands Drizzle `Table` objects in `select({ task: tasks, org: orgs })` cleanly.
+ * - Matches Drizzle's exact `Date` (UTC vs tz), `bigint({ mode: "number" | "bigint" })`, and `.mapWith(Number)`.
+ * - Marks outer-joined (`LEFT`/`RIGHT`/`FULL`) table groups as `nullableGroup` so unmatched joins map to `null`.
+ * - Auto-discovers both `.primaryKey()` and composite `primaryKey({ columns })`!
+ */
+export function extractDrizzleColumns(query: DrizzleSelectQueryLike): ExtractedDrizzleMeta {
+  const fields = query.config?.fields;
+  if (!fields || typeof fields !== "object") {
+    return { columns: [], autoPkIndices: [] };
+  }
+
+  // Track tables introduced via outer joins so unmatched rows become `null` instead of `{ id: null, ... }`.
+  const outerJoinedTables = new Set<unknown>();
+  const outerJoinedTableNames = new Set<string>();
+  for (const join of query.config?.joins ?? []) {
+    if (join.joinType === "left" || join.joinType === "right" || join.joinType === "full") {
+      if (join.table) {
+        outerJoinedTables.add(join.table);
+        const tname = (join.table as Record<symbol, unknown>)[SYM_TABLE_NAME];
+        if (typeof tname === "string") {
+          outerJoinedTableNames.add(tname);
+        }
+      }
+    }
+  }
+
+  const compositePkCache = new Map<unknown, Set<unknown>>();
+  function isPkColumn(col: DrizzleColumnLike): boolean {
+    if (col.primary === true) return true;
+    if (!col.table) return false;
+    let set = compositePkCache.get(col.table);
+    if (!set) {
+      set = getCompositePkColumns(col.table);
+      compositePkCache.set(col.table, set);
+    }
+    return set.has(col);
+  }
+
+  const columns: ColumnDescriptor[] = [];
+  const autoPkIndices: number[] = [];
+
+  function walk(obj: Record<string, unknown>, prefix: string[], groupNullable: string | undefined) {
+    for (const [key, val] of Object.entries(obj)) {
+      if (isDrizzleTable(val)) {
+        const tableCols = val[SYM_COLUMNS] as Record<string, unknown> | undefined;
+        if (tableCols && typeof tableCols === "object") {
+          const isOuter =
+            outerJoinedTables.has(val) ||
+            (typeof val[SYM_TABLE_NAME] === "string" &&
+              outerJoinedTableNames.has(val[SYM_TABLE_NAME] as string));
+          const nextNullable = prefix.length === 0 && isOuter ? key : groupNullable;
+          walk(tableCols, [...prefix, key], nextNullable);
+        }
+      } else if (isDrizzleColumn(val)) {
+        const index = columns.length;
+        const isOuterCol =
+          prefix.length === 1 &&
+          val.table !== undefined &&
+          (outerJoinedTables.has(val.table) ||
+            (typeof (val.table as Record<symbol, unknown>)[SYM_TABLE_NAME] === "string" &&
+              outerJoinedTableNames.has(
+                (val.table as Record<symbol, unknown>)[SYM_TABLE_NAME] as string,
+              )));
+        const nullableGroup = groupNullable ?? (isOuterCol ? prefix[0] : undefined);
+        columns.push({
+          index,
+          path: [...prefix, key],
+          pgType: "",
+          jsMode: inferColumnJsMode(val),
+          ...(nullableGroup ? { nullableGroup } : {}),
+        });
+        if (isPkColumn(val)) {
+          autoPkIndices.push(index);
+        }
+      } else if (isDrizzleSqlExpr(val)) {
+        const index = columns.length;
+        columns.push({
+          index,
+          path: [...prefix, key],
+          pgType: "",
+          jsMode: inferSqlExprJsMode(val, [...prefix, key].join(".")),
+          ...(groupNullable ? { nullableGroup: groupNullable } : {}),
+        });
+      } else if (val !== null && typeof val === "object") {
+        walk(val as Record<string, unknown>, [...prefix, key], groupNullable);
+      }
+    }
+  }
+
+  walk(fields, [], undefined);
+  return { columns, autoPkIndices };
+}
+
+/**
+ * Rejects Drizzle's relational query API (`db.query.*.findMany()`) with a clear actionable error in V1.
+ */
+export function assertSupportedDrizzleQuery(
+  query: unknown,
+): asserts query is DrizzleSelectQueryLike {
+  if (!query || typeof query !== "object") {
+    throw new Error(
+      "pgliven.query() expects a Drizzle SELECT query builder (e.g. db.select().from(table))",
+    );
+  }
+
+  const ctorName = (query as { constructor?: { name?: string } }).constructor?.name ?? "";
+  if (
+    ctorName.includes("RelationalQuery") ||
+    !("toSQL" in query) ||
+    typeof (query as { toSQL?: unknown }).toSQL !== "function"
+  ) {
+    throw new Error(
+      "Drizzle relational queries (`db.query.*.findMany()`) are not supported in PGLiven V1 because they use lateral JSON subqueries. Use `db.select().from(...)` (with `.leftJoin()` / `.innerJoin()` as needed) instead.",
+    );
+  }
+}
