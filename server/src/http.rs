@@ -465,6 +465,10 @@ fn sanitize_subscribe_error(err: &EngineError, dev_mode: bool) -> (&'static str,
     match err {
         EngineError::Sql(_) => ("INVALID_QUERY", "query is not allowed".into()),
         EngineError::TableNotInstalled(_) => ("TABLE_NOT_READY", "table is not enabled for live queries".into()),
+        EngineError::SchemaNotAllowed(_) => (
+            "SCHEMA_NOT_ALLOWED",
+            "table schema is not enabled for auto trigger install".into(),
+        ),
         EngineError::DisallowedRlsRole(_)
         | EngineError::DisallowedRlsSetting(_)
         | EngineError::MissingRlsRole => ("FORBIDDEN_RLS", "invalid RLS configuration".into()),

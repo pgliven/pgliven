@@ -1,0 +1,289 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Verify & Test
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: pgliven_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package versions
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' server/Cargo.toml | head -n1)"
+          CORE_VER="$(node -p "require('./packages/core/package.json').version")"
+          CLI_VER="$(node -p "require('./packages/cli/package.json').version")"
+          echo "Tag=$TAG_VER Cargo=$CARGO_VER Core=$CORE_VER CLI=$CLI_VER"
+          test "$TAG_VER" = "$CARGO_VER"
+          test "$TAG_VER" = "$CORE_VER"
+          test "$TAG_VER" = "$CLI_VER"
+
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Build & test Rust server
+        env:
+          DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/pgliven_test
+        run: |
+          cargo build --manifest-path server/Cargo.toml --locked
+          cargo test --manifest-path server/Cargo.toml --locked --lib --bins
+
+      - name: Build, typecheck & test TypeScript packages
+        env:
+          DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/pgliven_test
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+  docker:
+    name: Docker Image (GHCR)
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  binaries:
+    name: Build Binary (${{ matrix.target }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bin: pgliven
+            cross_linux_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bin: pgliven
+            cross_linux_arm64: true
+          - target: x86_64-apple-darwin
+            os: macos-15
+            bin: pgliven
+            cross_linux_arm64: false
+          - target: aarch64-apple-darwin
+            os: macos-15
+            bin: pgliven
+            cross_linux_arm64: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin: pgliven.exe
+            cross_linux_arm64: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config
+          if [ "${{ matrix.cross_linux_arm64 }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: ${{ matrix.target }}
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: --sysroot=/usr/aarch64-linux-gnu
+        run: |
+          cargo build --manifest-path server/Cargo.toml --release --locked --target ${{ matrix.target }} --bin pgliven
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCHIVE="pgliven-v${VERSION}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist-release
+          tar -C "server/target/${{ matrix.target }}/release" -czf "dist-release/${ARCHIVE}" "${{ matrix.bin }}"
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --manifest-path server/Cargo.toml --release --locked --target ${{ matrix.target }} --bin pgliven
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $archive = "pgliven-v$version-${{ matrix.target }}.tar.gz"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -C "server\target\${{ matrix.target }}\release" -czf "dist-release\$archive" "${{ matrix.bin }}"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist-release/*.tar.gz
+          retention-days: 1
+
+  github-release:
+    name: GitHub Release & Checksums
+    needs: binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        working-directory: release-assets
+        run: |
+          sha256sum pgliven-*.tar.gz | sort -k2 > checksums.txt
+          cat checksums.txt
+
+      - name: Upload checksums.txt for npm publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/checksums.txt
+          retention-days: 1
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  npm:
+    name: Publish @pgliven/* to npm
+    needs: [test, github-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+
+      - name: Download release checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-checksums
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Embed binary SHA-256 checksums into CLI package.json
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const lines = fs.readFileSync("release-checksums/checksums.txt", "utf8").trim().split(/\r?\n/);
+            const checksums = {};
+            for (const line of lines) {
+              const m = line.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+              if (m) checksums[m[2].trim()] = m[1].toLowerCase();
+            }
+            const pkgPath = "packages/cli/package.json";
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            pkg.pglivenChecksums = checksums;
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+            console.log("Embedded checksums:", checksums);
+          '
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Publish packages to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::Missing NPM_TOKEN repository secret! Add it under Settings -> Secrets and variables -> Actions -> NPM_TOKEN."
+            exit 1
+          fi
+          TAG="latest"
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            TAG="next"
+          fi
+          pnpm -r publish --access public --tag "$TAG" --no-git-checks

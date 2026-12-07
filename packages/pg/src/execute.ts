@@ -261,5 +261,6 @@ export async function runLivePgQuery<T = Record<string, unknown>>(
     expiresAt,
     columns: exec.columns,
     pk: pkIndices,
+    url: server.publicUrl,
   });
 }

@@ -9,6 +9,7 @@ import {
   canonicalHashRows,
   createLiveEnvelope,
   createPGLivenServer,
+  deriveMasterSecretKeys,
   encodePgTextValue,
   formatParamForTicket,
   hydrateEnvelope,
@@ -205,4 +206,71 @@ test("JSON-safe envelope, microsecond timestamptz PKs, LEFT JOIN null, and in-pl
   const safe = mapRowsToObjects([[1]], [{ index: 0, path: ["__proto__", "polluted"], pgType: "int4" }]);
   assert.equal(({}).polluted, undefined);
   assert.deepEqual(safe, [{}]);
+});
+
+test("single PGLIVEN_SECRET HKDF matches Rust golden vector, embeds publicUrl, and poke warns once", async () => {
+  const derived = await deriveMasterSecretKeys("pgliven-golden-master-secret-32bytes!");
+  assert.equal(derived.kid, "s_adf89b80");
+  assert.equal(
+    Buffer.from(derived.ticketKey).toString("hex"),
+    "a9ac0a17ae995e384b1c85a433bbf85d4bf56155e3d00be9b3b45b3c66c41284",
+  );
+  assert.equal(derived.adminSecret, "4OVySv02qpWc_mSlMjTQx0-PKiI3PnXe_NhP8Y4ZZ-M");
+
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  let pokeStatus = 401;
+  let capturedAdminHeader = "";
+  try {
+    const server = createPGLivenServer({
+      url: "http://pgliven:4401",
+      publicUrl: "https://live.example.com",
+      secret: "pgliven-golden-master-secret-32bytes!",
+      fetch: async (_url, init) => {
+        capturedAdminHeader = init?.headers?.["x-pgliven-secret"] ?? "";
+        return new Response("", { status: pokeStatus });
+      },
+    });
+
+    assert.equal(server.url, "http://pgliven:4401");
+    assert.equal(server.publicUrl, "https://live.example.com");
+
+    const tok = await server.createTicket({
+      sql: "SELECT 1",
+      params: [],
+      pk: [],
+    });
+    assert.ok(tok.startsWith("v1.s_adf89b80."), `expected derived kid prefix, got: ${tok}`);
+    const verified = await server.verifyTicket(tok);
+    assert.equal(verified.sql, "SELECT 1");
+
+    // 401 warns once, second 401 is suppressed, 200 resets warning state
+    await server.poke();
+    await server.poke();
+    assert.equal(capturedAdminHeader, derived.adminSecret);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /401/);
+
+    pokeStatus = 200;
+    await server.poke();
+    pokeStatus = 401;
+    await server.poke();
+    assert.equal(warnings.length, 2);
+
+    // LiveQueryEnvelope.url survives toWireEnvelope + hydrateEnvelope
+    const env = createLiveEnvelope({
+      rows: [[1]],
+      liveToken: tok,
+      expiresAt: Date.now() + 60_000,
+      columns: [{ index: 0, path: ["id"], pgType: "int4" }],
+      pk: [0],
+      url: server.publicUrl,
+    });
+    assert.equal(env.url, "https://live.example.com");
+    assert.equal(toWireEnvelope(env).url, "https://live.example.com");
+    assert.equal(hydrateEnvelope(toWireEnvelope(env)).url, "https://live.example.com");
+  } finally {
+    console.warn = origWarn;
+  }
 });

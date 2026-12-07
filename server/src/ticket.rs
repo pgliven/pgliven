@@ -8,12 +8,15 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 const TICKET_VERSION: &str = "v1";
 const HKDF_INFO: &[u8] = b"pgliven-ticket-v1";
+const MASTER_HKDF_SALT: &[u8] = b"pgliven-master-v1";
+const MASTER_TICKET_INFO: &[u8] = b"pgliven-ticket-master-v1";
+const MASTER_ADMIN_INFO: &[u8] = b"pgliven-admin-v1";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const DEFAULT_MAX_TTL_SECS: i64 = 3600;
@@ -248,6 +251,37 @@ fn derive_subkey(master_key: &[u8], salt: &[u8]) -> Result<[u8; 32], TicketError
     Ok(okm)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedMasterKeys {
+    pub kid: String,
+    pub ticket_key: [u8; 32],
+    pub admin_secret: String,
+}
+
+/// Derives cryptographically separated ticket encryption key (with deterministic `kid`)
+/// and admin endpoint secret from a single `PGLIVEN_SECRET` via HKDF-SHA256.
+/// Matches `@pgliven/core`'s `deriveMasterSecretKeys` byte-for-byte.
+pub fn derive_master_secret_keys(secret: &str) -> DerivedMasterKeys {
+    let hk = Hkdf::<Sha256>::new(Some(MASTER_HKDF_SALT), secret.as_bytes());
+    let mut ticket_key = [0u8; 32];
+    hk.expand(MASTER_TICKET_INFO, &mut ticket_key)
+        .expect("32-byte HKDF-SHA256 output is always valid");
+
+    let mut admin_bytes = [0u8; 32];
+    hk.expand(MASTER_ADMIN_INFO, &mut admin_bytes)
+        .expect("32-byte HKDF-SHA256 output is always valid");
+
+    let kid_digest = Sha256::digest(ticket_key);
+    let kid = format!("s_{}", hex::encode(&kid_digest[..4]));
+    let admin_secret = URL_SAFE_NO_PAD.encode(admin_bytes);
+
+    DerivedMasterKeys {
+        kid,
+        ticket_key,
+        admin_secret,
+    }
+}
+
 /// Constant-time comparison for admin endpoint secret headers (`/poke`, `/revoke`).
 pub fn verify_admin_secret(expected: &str, provided: &str) -> bool {
     expected.as_bytes().ct_eq(provided.as_bytes()).into()
@@ -352,5 +386,19 @@ mod tests {
         assert!(verify_admin_secret("secret-123", "secret-123"));
         assert!(!verify_admin_secret("secret-123", "secret-124"));
         assert!(!verify_admin_secret("secret-123", "short"));
+    }
+
+    #[test]
+    fn master_secret_hkdf_matches_ts_golden_vector() {
+        let derived = derive_master_secret_keys("pgliven-golden-master-secret-32bytes!");
+        assert_eq!(derived.kid, "s_adf89b80");
+        assert_eq!(
+            hex::encode(derived.ticket_key),
+            "a9ac0a17ae995e384b1c85a433bbf85d4bf56155e3d00be9b3b45b3c66c41284"
+        );
+        assert_eq!(
+            derived.admin_secret,
+            "4OVySv02qpWc_mSlMjTQx0-PKiI3PnXe_NhP8Y4ZZ-M"
+        );
     }
 }

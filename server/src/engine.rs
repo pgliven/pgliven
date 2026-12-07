@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::StreamExt;
 use serde_json::Value;
 use sqlx::{Column, PgPool, Row};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, Semaphore, broadcast};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::canonical::canonical_hash_rows;
 use crate::catalog::{self, TableInfo};
@@ -33,6 +33,8 @@ use crate::traits::{
 static GLOBAL_VERSION: AtomicU64 = AtomicU64::new(1);
 
 const TABLE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Short `lock_timeout` on the request path so `InstallMode::Auto` never stalls writes on a hot table.
+const AUTO_INSTALL_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -46,6 +48,8 @@ pub enum EngineError {
     Db(#[from] sqlx::Error),
     #[error("table '{0}' does not have live triggers installed (add it to PGLIVEN_TABLES or run `pgliven sql`)")]
     TableNotInstalled(String),
+    #[error("table '{0}' is in a schema not allowed for auto trigger install (add the schema to PGLIVEN_SCHEMAS or add the table to PGLIVEN_TABLES)")]
+    SchemaNotAllowed(String),
     #[error("RLS role '{0}' is not in PGLIVEN_ALLOWED_RLS_ROLES")]
     DisallowedRlsRole(String),
     #[error("RLS setting '{0}' is not in PGLIVEN_ALLOWED_RLS_PREFIXES")]
@@ -176,6 +180,8 @@ pub struct LiveQueryEngine {
     init_locks: DashMap<QueryId, Arc<Mutex<()>>>,
     /// Cached table metadata + installed trigger `captured_cols` keyed by `(schema, name)`.
     table_cache: DashMap<(Option<String>, String), CachedTable>,
+    /// Deduplicates background trigger install retries after a request-path `lock_timeout`.
+    pending_trigger_installs: DashSet<u32>,
     concurrency: Arc<Semaphore>,
 }
 
@@ -197,6 +203,7 @@ impl LiveQueryEngine {
             entries: std::sync::Mutex::new(HashMap::new()),
             init_locks: DashMap::new(),
             table_cache: DashMap::new(),
+            pending_trigger_installs: DashSet::new(),
             concurrency: Arc::new(Semaphore::new(max_conc)),
         }
     }
@@ -589,7 +596,7 @@ impl LiveQueryEngine {
     }
 
     async fn resolve_and_verify_table(
-        &self,
+        self: &Arc<Self>,
         schema: Option<&str>,
         name: &str,
     ) -> Result<(TableInfo, HashSet<String>), EngineError> {
@@ -601,41 +608,127 @@ impl LiveQueryEngine {
         }
 
         let info = catalog::resolve_table(&self.pool, schema, name).await?;
-        let installed_cols = self.ensure_table_ready(&info).await?;
-        let now = Instant::now();
-        self.table_cache.insert(
-            cache_key,
-            CachedTable {
-                info: info.clone(),
-                installed_captured_cols: installed_cols.clone(),
-                cached_at: now,
-            },
-        );
-        self.table_cache.insert(
-            (Some(info.schema.clone()), info.name.clone()),
-            CachedTable {
-                info: info.clone(),
-                installed_captured_cols: installed_cols.clone(),
-                cached_at: now,
-            },
-        );
+        let (installed_cols, cacheable) = self.ensure_table_ready(&info).await?;
+        if cacheable {
+            let now = Instant::now();
+            self.table_cache.insert(
+                cache_key,
+                CachedTable {
+                    info: info.clone(),
+                    installed_captured_cols: installed_cols.clone(),
+                    cached_at: now,
+                },
+            );
+            self.table_cache.insert(
+                (Some(info.schema.clone()), info.name.clone()),
+                CachedTable {
+                    info: info.clone(),
+                    installed_captured_cols: installed_cols.clone(),
+                    cached_at: now,
+                },
+            );
+        }
         Ok((info, installed_cols))
     }
 
-    async fn ensure_table_ready(&self, table: &TableInfo) -> Result<HashSet<String>, EngineError> {
+    async fn ensure_table_ready(
+        self: &Arc<Self>,
+        table: &TableInfo,
+    ) -> Result<(HashSet<String>, bool), EngineError> {
         if let Some(cols) = setup::get_installed_captured_cols(&self.pool, table.relid).await? {
-            return Ok(cols.into_iter().collect());
+            return Ok((cols.into_iter().collect(), true));
         }
-        if self.config.install_mode == InstallMode::Lazy && self.config.dev_mode {
-            setup::ensure_table_triggers(
+        if self.config.install_mode == InstallMode::Auto {
+            if !self.config.is_auto_install_schema_allowed(&table.schema) {
+                return Err(EngineError::SchemaNotAllowed(table.qualified_ident()));
+            }
+            match setup::ensure_table_triggers_with_timeout(
                 &self.setup_pool,
                 table,
                 self.config.bulk_distinct_key_threshold,
+                AUTO_INSTALL_LOCK_TIMEOUT,
             )
-            .await?;
-            return Ok(table.captured_cols.iter().map(|c| c.name.clone()).collect());
+            .await
+            {
+                Ok(_) => {
+                    return Ok((
+                        table.captured_cols.iter().map(|c| c.name.clone()).collect(),
+                        true,
+                    ));
+                }
+                Err(e) if e.is_lock_timeout() => {
+                    warn!(
+                        relid = table.relid,
+                        table = %table.qualified_ident(),
+                        "table busy during auto trigger install (lock_timeout); serving subscribe and retrying in background"
+                    );
+                    self.spawn_trigger_install_retry(table.clone());
+                    // Register unkeyed/bulk listener and skip caching until background install lands.
+                    return Ok((HashSet::new(), false));
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         Err(EngineError::TableNotInstalled(table.qualified_ident()))
+    }
+
+    fn spawn_trigger_install_retry(self: &Arc<Self>, table: TableInfo) {
+        if !self.pending_trigger_installs.insert(table.relid) {
+            return;
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let backoffs_ms = [500_u64, 1_000, 2_000, 4_000, 8_000, 15_000];
+            for delay_ms in backoffs_ms {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                match setup::ensure_table_triggers_with_timeout(
+                    &engine.setup_pool,
+                    &table,
+                    engine.config.bulk_distinct_key_threshold,
+                    Duration::from_millis(500),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        info!(
+                            relid = table.relid,
+                            table = %table.qualified_ident(),
+                            "background auto trigger install succeeded"
+                        );
+                        engine.clear_table_cache();
+                        engine.pending_trigger_installs.remove(&table.relid);
+                        // Catch up all active subscribers on this table after trigger lands.
+                        engine
+                            .notify_changes(vec![TableChange {
+                                relid: table.relid,
+                                keys: BTreeMap::new(),
+                                unknown_cols: Default::default(),
+                                is_bulk: true,
+                            }])
+                            .await;
+                        return;
+                    }
+                    Err(e) if e.is_lock_timeout() => {
+                        debug!(
+                            relid = table.relid,
+                            table = %table.qualified_ident(),
+                            delay_ms,
+                            "background trigger install hit lock_timeout, will retry"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            relid = table.relid,
+                            table = %table.qualified_ident(),
+                            error = %e,
+                            "background auto trigger install failed"
+                        );
+                        break;
+                    }
+                }
+            }
+            engine.pending_trigger_installs.remove(&table.relid);
+        });
     }
 
     fn validate_rls(&self, rls: &Option<RlsClaims>) -> Result<(), EngineError> {

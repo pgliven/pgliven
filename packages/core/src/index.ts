@@ -35,12 +35,14 @@ export type {
 export {
   createPGLivenServer,
   decryptTicket,
+  deriveMasterSecretKeys,
   encryptTicket,
   parseTicketKeys,
 } from "./ticket.js";
 export type {
   CreatedTicket,
   CreateTicketInput,
+  DerivedMasterKeys,
   PGLivenServerClient,
   PGLivenServerConfig,
   PokeOptions,

@@ -50,6 +50,7 @@ fn test_config(db_url: String, tables: Vec<String>) -> Arc<Config> {
         install_mode: InstallMode::Boot,
         dev_mode: true,
         tables,
+        allowed_schemas: vec!["public".into()],
         allowed_rls_roles: vec![],
         allowed_rls_prefixes: vec!["request.".into(), "app.".into()],
         poll_interval_ms: 60,

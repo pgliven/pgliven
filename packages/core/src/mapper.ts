@@ -117,6 +117,7 @@ export function createLiveEnvelope<T>(input: {
   expiresAt: number;
   columns: ColumnDescriptor[];
   pk: number[];
+  url?: string;
 }): LiveQueryEnvelope<T> {
   return {
     rows: input.rows,
@@ -125,12 +126,13 @@ export function createLiveEnvelope<T>(input: {
     expiresAt: input.expiresAt,
     columns: input.columns,
     pk: input.pk,
+    ...(input.url ? { url: input.url } : {}),
   };
 }
 
 /**
  * Strips hydrated `data` from a `LiveQueryEnvelope`, returning only the compact, 100% JSON-safe
- * canonical wire payload (`rows`, `liveToken`, `expiresAt`, `columns`, `pk`).
+ * canonical wire payload (`rows`, `liveToken`, `expiresAt`, `columns`, `pk`, and optional `url`).
  * Preserves row type `T` so hooks & `PGLivenClient.subscribe()` remain strongly typed.
  */
 export function toWireEnvelope<T>(
@@ -142,6 +144,7 @@ export function toWireEnvelope<T>(
     expiresAt: envelope.expiresAt,
     columns: envelope.columns,
     pk: envelope.pk,
+    ...(envelope.url ? { url: envelope.url } : {}),
   };
 }
 
@@ -169,6 +172,7 @@ export function hydrateEnvelope<T>(
     rows?: unknown[][];
     data?: T[];
     expiresAt?: number;
+    url?: string;
   },
 ): LiveQueryEnvelope<T> {
   if (Array.isArray(envelope.rows)) {
@@ -179,6 +183,7 @@ export function hydrateEnvelope<T>(
       expiresAt: envelope.expiresAt ?? 0,
       columns: envelope.columns,
       pk: envelope.pk,
+      ...(envelope.url ? { url: envelope.url } : {}),
     };
   }
   return {
@@ -188,6 +193,7 @@ export function hydrateEnvelope<T>(
     expiresAt: envelope.expiresAt ?? 0,
     columns: envelope.columns,
     pk: envelope.pk,
+    ...(envelope.url ? { url: envelope.url } : {}),
   };
 }
 

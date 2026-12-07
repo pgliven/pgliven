@@ -26,11 +26,29 @@ import {
   type ReactNode,
 } from "react";
 
-const PGLivenContext = createContext<PGLivenClient | null>(null);
+interface PGLivenProviderDefaults {
+  renewUrl?: string;
+  renewToken?: RenewTokenFn;
+  renewIntervalMs?: number;
+  visibilityPauseMs?: number;
+}
+
+interface PGLivenContextValue {
+  client: PGLivenClient | null;
+  defaults: PGLivenProviderDefaults;
+}
+
+const DEFAULT_CONTEXT: PGLivenContextValue = { client: null, defaults: {} };
+const PGLivenContext = createContext<PGLivenContextValue>(DEFAULT_CONTEXT);
 
 export interface PGLivenProviderProps {
   /** Pre-constructed client OR options to create/share a browser `PGLivenClient`. */
   client?: PGLivenClient;
+  /**
+   * Optional explicit PGLiven WebSocket URL. When omitted, `useLiveQuery` / `useLiveTanStackQuery`
+   * automatically connect using the `url` embedded in each server `LiveQueryEnvelope`
+   * (no build-time `NEXT_PUBLIC_PGLIVEN_URL` required!).
+   */
   url?: string;
   /** Optional renewal endpoint URL (e.g. `"/api/pgliven/renew"`). Zero fetch boilerplate! */
   renewUrl?: string;
@@ -41,34 +59,44 @@ export interface PGLivenProviderProps {
 }
 
 /**
- * Provides a shared `PGLivenClient` WebSocket connection to all `useLiveQuery()` hooks below it.
+ * Provides a shared `PGLivenClient` WebSocket connection (and default renewal options)
+ * to all `useLiveQuery()` hooks below it.
  * SSR-safe: never instantiates a WebSocket during server rendering!
  */
 export function PGLivenProvider(props: PGLivenProviderProps) {
   const { client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs, children } = props;
 
-  if (!client && !url) {
-    throw new Error("PGLivenProvider requires either `client` or `url`");
-  }
-
-  const resolvedClient = useMemo<PGLivenClient | null>(() => {
-    if (client) return client;
-    // Never open or cache a global WebSocket client on the Node SSR server!
-    if (typeof window === "undefined") return null;
-    return getSharedPGLivenClient({
-      url: url!,
+  const contextValue = useMemo<PGLivenContextValue>(() => {
+    const defaults: PGLivenProviderDefaults = {
       renewUrl,
       renewToken,
       renewIntervalMs,
       visibilityPauseMs,
-    });
+    };
+    if (client) {
+      return { client, defaults };
+    }
+    // Never open or cache a global WebSocket client on the Node SSR server!
+    if (typeof window === "undefined" || !url) {
+      return { client: null, defaults };
+    }
+    return {
+      client: getSharedPGLivenClient({
+        url,
+        renewUrl,
+        renewToken,
+        renewIntervalMs,
+        visibilityPauseMs,
+      }),
+      defaults,
+    };
   }, [client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs]);
 
-  return createElement(PGLivenContext.Provider, { value: resolvedClient }, children);
+  return createElement(PGLivenContext.Provider, { value: contextValue }, children);
 }
 
 export function usePGLivenClient(): PGLivenClient | null {
-  return useContext(PGLivenContext);
+  return useContext(PGLivenContext).client;
 }
 
 export interface UseLiveQueryOptions<T> {
@@ -118,7 +146,10 @@ export function useLiveQuery<T = unknown>(
   url: string | null | undefined,
   options?: UseLiveQueryOptions<T>,
 ): UseLiveQueryResult<T> {
-  const ctxClient = usePGLivenClient();
+  const ctx = useContext(PGLivenContext);
+  const ctxClient = ctx.client;
+  const ctxDefaultsRef = useRef(ctx.defaults);
+  ctxDefaultsRef.current = ctx.defaults;
   const enabled = options?.enabled ?? true;
   const initial = options?.initial;
 
@@ -169,43 +200,51 @@ export function useLiveQuery<T = unknown>(
     initialUrlOnTokenRef.current = { token: initialToken, url };
   }
 
-  const resolvedClient = useMemo<PGLivenClient | null>(() => {
+  const explicitClient = useMemo<PGLivenClient | null>(() => {
     if (options?.client) return options.client;
     if (ctxClient) return ctxClient;
     if (options?.wsUrl && typeof window !== "undefined") {
-      return getSharedPGLivenClient({ url: options.wsUrl });
+      return getSharedPGLivenClient({ ...ctxDefaultsRef.current, url: options.wsUrl });
     }
     return null;
   }, [options?.client, ctxClient, options?.wsUrl]);
 
   useEffect(() => {
     if (!enabled) return;
-    if (!resolvedClient) {
-      if (typeof window !== "undefined") {
-        setStatus("error");
-        setError({
-          code: "NO_CLIENT",
-          message: "Wrap your app in <PGLivenProvider url={...}> or pass `wsUrl` / `client`",
-        });
-      }
-      return;
-    }
 
     let cancelled = false;
     const abort = new AbortController();
     let activeUnsub: (() => void) | null = null;
 
     function attach(env: AnyLiveQueryEnvelope<T>) {
-      if (cancelled || !resolvedClient) return;
+      if (cancelled) return;
       const hydrated = hydrateEnvelope<T>(env);
       setData(hydrated.data);
       setIsLoading(false);
+
+      const targetClient =
+        explicitClient ??
+        (hydrated.url && typeof window !== "undefined"
+          ? getSharedPGLivenClient({ ...ctxDefaultsRef.current, url: hydrated.url })
+          : null);
+
+      if (!targetClient) {
+        if (typeof window !== "undefined") {
+          setStatus("error");
+          setError({
+            code: "NO_CLIENT",
+            message:
+              "Wrap your app in <PGLivenProvider url={...}>, pass `wsUrl` / `client`, or include `url` in the server envelope (PGLIVEN_PUBLIC_URL / PGLIVEN_URL)",
+          });
+        }
+        return;
+      }
 
       const renewFn = renewTokenRef.current
         ? (oldTok: string) => renewTokenRef.current!(oldTok)
         : undefined;
 
-      const sub = resolvedClient.subscribe<T>(hydrated, {
+      const sub = targetClient.subscribe<T>(hydrated, {
         renewToken: renewFn,
         onExpired: url
           ? () => {
@@ -260,7 +299,7 @@ export function useLiveQuery<T = unknown>(
       abort.abort();
       activeUnsub?.();
     };
-  }, [url, enabled, resolvedClient, initialToken, refetchNonce]);
+  }, [url, enabled, explicitClient, initialToken, refetchNonce]);
 
   return { data, isLoading, status, error };
 }
@@ -294,7 +333,10 @@ export interface UseLiveTanStackOptions<T> {
 export function useLiveTanStackQuery<T = unknown>(
   options: UseLiveTanStackOptions<T>,
 ): { status: SubscriptionStatus; error: LiveError | undefined } {
-  const ctxClient = usePGLivenClient();
+  const ctx = useContext(PGLivenContext);
+  const ctxClient = ctx.client;
+  const ctxDefaultsRef = useRef(ctx.defaults);
+  ctxDefaultsRef.current = ctx.defaults;
   const [status, setStatus] = useState<SubscriptionStatus>("connecting");
   const [error, setError] = useState<LiveError | undefined>(undefined);
 
@@ -332,14 +374,16 @@ export function useLiveTanStackQuery<T = unknown>(
     flushIfSettled();
   });
 
+  const envelopeUrl = options.envelope?.url;
   const resolvedClient = useMemo<PGLivenClient | null>(() => {
     if (options.client) return options.client;
     if (ctxClient) return ctxClient;
-    if (options.wsUrl && typeof window !== "undefined") {
-      return getSharedPGLivenClient({ url: options.wsUrl });
+    const targetUrl = options.wsUrl ?? envelopeUrl;
+    if (targetUrl && typeof window !== "undefined") {
+      return getSharedPGLivenClient({ ...ctxDefaultsRef.current, url: targetUrl });
     }
     return null;
-  }, [options.client, ctxClient, options.wsUrl]);
+  }, [options.client, ctxClient, options.wsUrl, envelopeUrl]);
 
   const queryKeyHash = JSON.stringify(options.queryKey);
   const envelopeToken = options.envelope?.liveToken;

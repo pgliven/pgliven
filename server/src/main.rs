@@ -43,7 +43,7 @@ enum Command {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Run in local dev mode (loads .env/.env.local, binds 127.0.0.1, lazy triggers, single PGLIVEN_SECRET)
+    /// Run in local dev mode (loads .env/.env.local, binds 127.0.0.1, auto triggers)
     Dev {
         /// Override listening port (defaults to PGLIVEN_PORT or 4400)
         #[arg(short, long)]
@@ -57,8 +57,8 @@ enum Command {
     },
     /// Generate strong 32-byte secrets ready to paste into .env or production config
     Keygen {
-        /// Emit production PGLIVEN_TICKET_KEYS + PGLIVEN_ADMIN_SECRET pair instead of dev PGLIVEN_SECRET
-        #[arg(long)]
+        /// Emit separate PGLIVEN_TICKET_KEYS + PGLIVEN_ADMIN_SECRET pair for manual key rotation
+        #[arg(long, alias = "split")]
         prod: bool,
     },
     /// Print idempotent SQL to install the private schema and triggers for PGLIVEN_TABLES
@@ -336,8 +336,24 @@ async fn run_serve(
     host_override: Option<String>,
     env_file: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, loaded_files) =
-        load_serve_config(dev_shortcut, port_override, host_override.as_deref(), env_file.as_deref())?;
+    let (config, loaded_files) = match load_serve_config(
+        dev_shortcut,
+        port_override,
+        host_override.as_deref(),
+        env_file.as_deref(),
+    ) {
+        Ok(ok) => ok,
+        Err(e) => {
+            if e.to_string().contains("PGLIVEN_SECRET") {
+                let sample = generate_secret_32();
+                return Err(format!(
+                    "{e}\n\nSet one shared secret on both PGLiven and your app, e.g.:\n  PGLIVEN_SECRET={sample}\n(or run `pgliven keygen`)"
+                )
+                .into());
+            }
+            return Err(e);
+        }
+    };
     let config = Arc::new(config);
 
     if !loaded_files.is_empty() {
@@ -381,11 +397,40 @@ async fn run_serve(
         pool.clone()
     };
 
-    // Base schema & optional boot table trigger installation.
+    // Base schema & boot/auto table trigger installation (re-checks previously auto-installed tables on boot).
     let mut preloaded = std::collections::HashMap::new();
     if config.install_mode != InstallMode::Off {
         setup::ensure_base_schema(&setup_pool).await?;
-        let tables = catalog::load_tables(&setup_pool, &config.tables).await?;
+        let mut tables = catalog::load_tables(&setup_pool, &config.tables).await?;
+        if config.install_mode == InstallMode::Auto {
+            let known = setup::list_installed_tables(&setup_pool).await?;
+            for (old_relid, schema, name) in known {
+                if tables.contains_key(&old_relid) {
+                    continue;
+                }
+                match catalog::resolve_table(&setup_pool, Some(&schema), &name).await {
+                    Ok(info) => {
+                        tables.entry(info.relid).or_insert(info);
+                    }
+                    Err(catalog::CatalogError::TableNotFound(_)) => {
+                        warn!(
+                            relid = old_relid,
+                            table = %format!("{schema}.{name}"),
+                            "pruning stale trigger_meta entry for dropped table"
+                        );
+                        let _ = setup::delete_trigger_meta(&setup_pool, old_relid).await;
+                    }
+                    Err(e) => {
+                        warn!(
+                            relid = old_relid,
+                            table = %format!("{schema}.{name}"),
+                            error = %e,
+                            "skipping previously tracked table during boot re-check"
+                        );
+                    }
+                }
+            }
+        }
         for t in tables.values() {
             setup::ensure_table_triggers(&setup_pool, t, config.bulk_distinct_key_threshold).await?;
         }

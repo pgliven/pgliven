@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use thiserror::Error;
@@ -7,11 +9,25 @@ use crate::brand;
 use crate::catalog::{CapturedColumn, TableInfo};
 
 const MAX_CAPTURED_VAL_BYTES: usize = 256;
+/// Advisory lock namespace prefix ("pgln" = 0x70676c6e) combined with relid (or 0 for base schema).
+const PGLIVEN_ADVISORY_LOCK_PREFIX: i64 = 0x7067_6c6e_i64 << 32;
 
 #[derive(Debug, Error)]
 pub enum SetupError {
     #[error("database error during setup: {0}")]
     Db(#[from] sqlx::Error),
+}
+
+impl SetupError {
+    /// Returns `true` when Postgres aborted DDL due to `lock_timeout` (SQLSTATE `55P03`).
+    pub fn is_lock_timeout(&self) -> bool {
+        match self {
+            SetupError::Db(sqlx::Error::Database(db_err)) => {
+                db_err.code().as_deref() == Some("55P03")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Generates idempotent SQL to create the private `pgliven` schema, `pgliven.gate` sequence (PG14+ compatible),
@@ -395,22 +411,90 @@ ALTER TABLE {tbl} ENABLE ALWAYS TRIGGER {s}_trunc;
     )
 }
 
-/// Installs the base private schema idempotently.
+/// Installs the base private schema idempotently under a transaction-scoped advisory lock
+/// so simultaneous multi-replica boots never race on `CREATE SCHEMA IF NOT EXISTS`.
 pub async fn ensure_base_schema(pool: &PgPool) -> Result<(), SetupError> {
-    sqlx::raw_sql(&base_schema_sql()).execute(pool).await?;
+    let mut conn = pool.acquire().await?;
+    sqlx::Executor::execute(&mut *conn, "BEGIN").await?;
+    let res = ensure_base_schema_in_tx(&mut conn).await;
+    match res {
+        Ok(()) => {
+            sqlx::Executor::execute(&mut *conn, "COMMIT").await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
+            Err(e.into())
+        }
+    }
+}
+
+async fn ensure_base_schema_in_tx(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+        .persistent(false)
+        .bind(PGLIVEN_ADVISORY_LOCK_PREFIX)
+        .execute(&mut *conn)
+        .await?;
+    let base_sql = base_schema_sql();
+    sqlx::Executor::execute(&mut *conn, base_sql.as_str()).await?;
     Ok(())
 }
 
-/// Installs or updates triggers on a single table and records `captured_cols` in `pgliven.trigger_meta`.
-/// Always rolls back cleanly if `lock_timeout` fires so pooled connections are never poisoned!
+/// Lists all tables previously recorded in `pgliven.trigger_meta` so `InstallMode::Auto`
+/// can re-check their trigger hashes at boot (picking up schema migrations automatically).
+pub async fn list_installed_tables(pool: &PgPool) -> Result<Vec<(u32, String, String)>, SetupError> {
+    let s = brand::SCHEMA_NAME;
+    let rows = sqlx::query(&format!(
+        "SELECT relid::bigint AS relid, schema_name, table_name
+         FROM {s}.trigger_meta
+         ORDER BY schema_name, table_name"
+    ))
+    .persistent(false)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let relid = r.try_get::<i64, _>("relid")? as u32;
+        let schema: String = r.try_get("schema_name")?;
+        let name: String = r.try_get("table_name")?;
+        out.push((relid, schema, name));
+    }
+    Ok(out)
+}
+
+/// Removes a stale `pgliven.trigger_meta` row for a table that was dropped.
+pub async fn delete_trigger_meta(pool: &PgPool, relid: u32) -> Result<(), SetupError> {
+    let s = brand::SCHEMA_NAME;
+    sqlx::query(&format!("DELETE FROM {s}.trigger_meta WHERE relid = $1::oid"))
+        .persistent(false)
+        .bind(relid as i64)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Installs or updates triggers on a single table with the default 2s `lock_timeout` (boot/CLI path).
 pub async fn ensure_table_triggers(
     pool: &PgPool,
     table: &TableInfo,
     bulk_threshold: usize,
 ) -> Result<bool, SetupError> {
+    ensure_table_triggers_with_timeout(pool, table, bulk_threshold, Duration::from_secs(2)).await
+}
+
+/// Installs or updates triggers on a single table and records `captured_cols` in `pgliven.trigger_meta`.
+/// Serialized per-table via `pg_advisory_xact_lock` so concurrent replicas/subscribes never hit
+/// `tuple concurrently updated`, and always rolls back cleanly if `lock_timeout` fires.
+pub async fn ensure_table_triggers_with_timeout(
+    pool: &PgPool,
+    table: &TableInfo,
+    bulk_threshold: usize,
+    lock_timeout: Duration,
+) -> Result<bool, SetupError> {
     let s = brand::SCHEMA_NAME;
     let desired_hash = table_trigger_hash(table, bulk_threshold);
 
+    // Fast lock-free read-only check before taking any write transaction or advisory lock.
     let (existing_hash, trigger_count) = {
         let mut conn = pool.acquire().await?;
         sqlx::Executor::execute(&mut *conn, "BEGIN TRANSACTION READ ONLY").await?;
@@ -435,73 +519,109 @@ pub async fn ensure_table_triggers(
         return Ok(false);
     }
 
-    // Lock-free function install/refresh first.
-    sqlx::raw_sql(&table_trigger_functions_sql(table, bulk_threshold))
-        .execute(pool)
+    let captured_names: Vec<String> = table.captured_cols.iter().map(|c| c.name.clone()).collect();
+    let lock_key = PGLIVEN_ADVISORY_LOCK_PREFIX | (table.relid as i64 & 0xffff_ffff);
+    let timeout_ms = lock_timeout.as_millis().clamp(50, 60_000);
+
+    let mut conn = pool.acquire().await?;
+    sqlx::Executor::execute(&mut *conn, "BEGIN").await?;
+    let tx_res = ensure_table_triggers_in_tx(
+        &mut conn,
+        table,
+        bulk_threshold,
+        &desired_hash,
+        &captured_names,
+        lock_key,
+        timeout_ms,
+    )
+    .await;
+
+    match tx_res {
+        Ok(installed) => {
+            sqlx::Executor::execute(&mut *conn, "COMMIT").await?;
+            if installed {
+                info!(
+                    relid = table.relid,
+                    table = %table.qualified_ident(),
+                    captured_cols = captured_names.len(),
+                    "installed triggers"
+                );
+            }
+            Ok(installed)
+        }
+        Err(e) => {
+            let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
+            Err(e)
+        }
+    }
+}
+
+async fn ensure_table_triggers_in_tx(
+    conn: &mut sqlx::PgConnection,
+    table: &TableInfo,
+    bulk_threshold: usize,
+    desired_hash: &str,
+    captured_names: &[String],
+    lock_key: i64,
+    timeout_ms: u128,
+) -> Result<bool, SetupError> {
+    let s = brand::SCHEMA_NAME;
+
+    // Serialize concurrent replicas/subscribes on this exact table OID.
+    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+        .persistent(false)
+        .bind(lock_key)
+        .execute(&mut *conn)
         .await?;
 
-    // Only touch table triggers if missing or not ENABLE ALWAYS.
-    if trigger_count < 4 {
-        let mut conn = pool.acquire().await?;
-        sqlx::Executor::execute(&mut *conn, "BEGIN").await?;
-        let res: Result<(), sqlx::Error> = async {
-            sqlx::Executor::execute(&mut *conn, "SET LOCAL lock_timeout = '2s'").await?;
-            for stmt in table_triggers_ddl_sql(table).split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                sqlx::Executor::execute(&mut *conn, stmt).await?;
-            }
-            Ok(())
-        }
-        .await;
-        match res {
-            Ok(()) => {
-                sqlx::Executor::execute(&mut *conn, "COMMIT").await?;
-            }
-            Err(e) => {
-                let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                return Err(e.into());
-            }
+    // Re-check inside advisory lock (double-checked locking eliminates redundant DDL!).
+    let locked_hash: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT version_hash FROM {s}.trigger_meta WHERE relid = $1::oid"
+    ))
+    .persistent(false)
+    .bind(table.relid as i64)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let locked_trigger_count =
+        installed_always_trigger_count_on_conn(&mut *conn, table.relid).await?;
+
+    if locked_hash.as_deref() == Some(desired_hash) && locked_trigger_count == 4 {
+        return Ok(false);
+    }
+
+    // Lock-free trigger function install/refresh first.
+    let fn_sql = table_trigger_functions_sql(table, bulk_threshold);
+    sqlx::Executor::execute(&mut *conn, fn_sql.as_str()).await?;
+
+    // Only acquire table locks if triggers are missing or not ENABLE ALWAYS.
+    if locked_trigger_count < 4 {
+        let set_timeout = format!("SET LOCAL lock_timeout = '{timeout_ms}ms'");
+        sqlx::Executor::execute(&mut *conn, set_timeout.as_str()).await?;
+        let ddl = table_triggers_ddl_sql(table);
+        for stmt in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::Executor::execute(&mut *conn, stmt).await?;
         }
     }
 
-    let captured_names: Vec<String> = table.captured_cols.iter().map(|c| c.name.clone()).collect();
-    {
-        let mut conn = pool.acquire().await?;
-        sqlx::Executor::execute(&mut *conn, "BEGIN").await?;
-        let upsert_res = sqlx::query(&format!(
-            "INSERT INTO {s}.trigger_meta (relid, schema_name, table_name, version_hash, captured_cols, installed_at)
-             VALUES ($1::oid, $2, $3, $4, $5, pg_catalog.now())
-             ON CONFLICT (relid) DO UPDATE
-             SET schema_name = EXCLUDED.schema_name,
-                 table_name = EXCLUDED.table_name,
-                 version_hash = EXCLUDED.version_hash,
-                 captured_cols = EXCLUDED.captured_cols,
-                 installed_at = pg_catalog.now()"
-        ))
-        .persistent(false)
-        .bind(table.relid as i64)
-        .bind(&table.schema)
-        .bind(&table.name)
-        .bind(&desired_hash)
-        .bind(&captured_names)
-        .execute(&mut *conn)
-        .await;
-        match upsert_res {
-            Ok(_) => {
-                sqlx::Executor::execute(&mut *conn, "COMMIT").await?;
-            }
-            Err(e) => {
-                let _ = sqlx::Executor::execute(&mut *conn, "ROLLBACK").await;
-                return Err(e.into());
-            }
-        }
-    }
+    sqlx::query(&format!(
+        "INSERT INTO {s}.trigger_meta (relid, schema_name, table_name, version_hash, captured_cols, installed_at)
+         VALUES ($1::oid, $2, $3, $4, $5, pg_catalog.now())
+         ON CONFLICT (relid) DO UPDATE
+         SET schema_name = EXCLUDED.schema_name,
+             table_name = EXCLUDED.table_name,
+             version_hash = EXCLUDED.version_hash,
+             captured_cols = EXCLUDED.captured_cols,
+             installed_at = pg_catalog.now()"
+    ))
+    .persistent(false)
+    .bind(table.relid as i64)
+    .bind(&table.schema)
+    .bind(&table.name)
+    .bind(desired_hash)
+    .bind(captured_names)
+    .execute(&mut *conn)
+    .await?;
 
-    info!(
-        relid = table.relid,
-        table = %table.qualified_ident(),
-        captured_cols = captured_names.len(),
-        "installed triggers"
-    );
     Ok(true)
 }
 

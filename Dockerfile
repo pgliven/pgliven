@@ -41,6 +41,7 @@ COPY --from=builder /app/LICENSE /usr/share/licenses/pgliven/LICENSE
 
 LABEL org.opencontainers.image.title="PGLiven" \
       org.opencontainers.image.description="Fair-source live SQL query server for pure Postgres" \
+      org.opencontainers.image.source="https://github.com/pgliven/pgliven" \
       org.opencontainers.image.licenses="FSL-1.1-ALv2"
 
 USER pgliven

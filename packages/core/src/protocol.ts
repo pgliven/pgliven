@@ -56,6 +56,8 @@ export interface LiveQueryEnvelope<T = unknown> {
   columns: ColumnDescriptor[];
   /** Positional primary key indices in `rows` / `columns` (empty = full snapshot replace). */
   pk: number[];
+  /** Optional public PGLiven server URL so clients can auto-connect without `NEXT_PUBLIC_PGLIVEN_URL`. */
+  url?: string;
 }
 
 /**
@@ -68,6 +70,7 @@ export interface WireLiveQueryEnvelope<T = unknown> {
   expiresAt: number;
   columns: ColumnDescriptor[];
   pk: number[];
+  url?: string;
   readonly __rowType?: T;
 }
 

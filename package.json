@@ -11,7 +11,8 @@
     "test:server": "cargo test --manifest-path server/Cargo.toml",
     "check:server": "cargo check --manifest-path server/Cargo.toml",
     "db:up": "docker compose up -d --wait",
-    "db:down": "docker compose down"
+    "db:down": "docker compose down",
+    "release": "node scripts/release.mjs"
   },
   "devDependencies": {
     "turbo": "^2.5.0",

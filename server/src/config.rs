@@ -2,26 +2,28 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 use crate::brand;
+use crate::ticket::derive_master_secret_keys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
-    /// Install triggers on startup for explicitly declared `tables` (default).
+    /// Automatically install triggers on first subscribe (with short lock_timeout + background retry)
+    /// and re-check previously installed tables on boot (default).
+    Auto,
+    /// Install triggers only at startup for explicitly declared `PGLIVEN_TABLES`; reject unlisted tables.
     Boot,
     /// Never run DDL; assume DBA/migrations ran `pgliven sql`.
     Off,
-    /// Dev-only: lazily install triggers on first subscribe (requires dev_mode = true).
-    Lazy,
 }
 
 impl InstallMode {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "lazy" => Ok(Self::Auto),
             "boot" => Ok(Self::Boot),
             "off" => Ok(Self::Off),
-            "lazy" => Ok(Self::Lazy),
             other => Err(ConfigError::InvalidValue {
                 field: "PGLIVEN_INSTALL_MODE",
-                detail: format!("expected 'boot', 'off', or 'lazy', got '{other}'"),
+                detail: format!("expected 'auto', 'boot', or 'off', got '{other}'"),
             }),
         }
     }
@@ -54,6 +56,8 @@ pub struct Config {
     pub install_mode: InstallMode,
     pub dev_mode: bool,
     pub tables: Vec<String>,
+    /// Allowed schemas for `InstallMode::Auto` trigger installation (defaults to `["public"]`; `"*"` allows all user schemas).
+    pub allowed_schemas: Vec<String>,
     /// Explicitly allowlisted Postgres roles for optional `rls.role` switching. Defaults to empty (deny all).
     pub allowed_rls_roles: Vec<String>,
     /// Allowed dotted custom GUC prefixes for `rls.claims`.
@@ -189,35 +193,44 @@ impl Config {
 
         let (primary_kid, ticket_keys) = parse_ticket_keys_with(&get, dev_mode)?;
 
-        let admin_secret = trimmed_non_empty(&get, "PGLIVEN_ADMIN_SECRET")
-            .or_else(|| {
-                if dev_mode {
-                    trimmed_non_empty(&get, "PGLIVEN_SECRET")
-                } else {
-                    None
-                }
-            })
-            .ok_or(ConfigError::Missing("PGLIVEN_ADMIN_SECRET"))?;
+        let min_secret_len = if dev_mode { 16 } else { 32 };
+        let admin_secret = if let Some(explicit) = trimmed_non_empty(&get, "PGLIVEN_ADMIN_SECRET") {
+            if !dev_mode && explicit.len() < 32 {
+                return Err(ConfigError::InvalidValue {
+                    field: "PGLIVEN_ADMIN_SECRET",
+                    detail: "admin secret must be at least 32 bytes in production".into(),
+                });
+            }
+            explicit
+        } else if let Some(single) = trimmed_non_empty(&get, "PGLIVEN_SECRET") {
+            if single.len() < min_secret_len {
+                return Err(ConfigError::InvalidValue {
+                    field: "PGLIVEN_SECRET",
+                    detail: format!(
+                        "must be at least {min_secret_len} bytes (run `pgliven keygen`)"
+                    ),
+                });
+            }
+            derive_master_secret_keys(&single).admin_secret
+        } else {
+            return Err(ConfigError::Missing(
+                "PGLIVEN_SECRET (or PGLIVEN_ADMIN_SECRET)",
+            ));
+        };
 
-        if !dev_mode && admin_secret.len() < 32 {
-            return Err(ConfigError::InvalidValue {
-                field: "PGLIVEN_ADMIN_SECRET",
-                detail: "admin secret must be at least 32 bytes in production".into(),
-            });
-        }
-
-        let default_install_mode = if dev_mode { "lazy" } else { "boot" };
-        let install_mode_raw = trimmed_non_empty(&get, "PGLIVEN_INSTALL_MODE")
-            .unwrap_or_else(|| default_install_mode.to_string());
+        let install_mode_raw =
+            trimmed_non_empty(&get, "PGLIVEN_INSTALL_MODE").unwrap_or_else(|| "auto".to_string());
         let install_mode = InstallMode::parse(&install_mode_raw)?;
-        if install_mode == InstallMode::Lazy && !dev_mode {
-            return Err(ConfigError::InvalidValue {
-                field: "PGLIVEN_INSTALL_MODE",
-                detail: "'lazy' runtime DDL is forbidden in production (use `pgliven dev`)".into(),
-            });
-        }
 
         let tables = parse_csv_with(&get, "PGLIVEN_TABLES");
+        let allowed_schemas = {
+            let custom = parse_csv_with(&get, "PGLIVEN_SCHEMAS");
+            if custom.is_empty() {
+                vec!["public".to_string()]
+            } else {
+                custom
+            }
+        };
         let allowed_rls_roles = parse_csv_with(&get, "PGLIVEN_ALLOWED_RLS_ROLES");
         let allowed_rls_prefixes = {
             let custom = parse_csv_with(&get, "PGLIVEN_ALLOWED_RLS_PREFIXES");
@@ -259,6 +272,7 @@ impl Config {
             install_mode,
             dev_mode,
             tables,
+            allowed_schemas,
             allowed_rls_roles,
             allowed_rls_prefixes,
             poll_interval_ms: env_parse_with(&get, "PGLIVEN_POLL_INTERVAL_MS", 500)?,
@@ -280,6 +294,20 @@ impl Config {
         self.admin_database_url
             .as_deref()
             .unwrap_or(self.database_url.as_str())
+    }
+
+    pub fn is_auto_install_schema_allowed(&self, schema: &str) -> bool {
+        if matches!(
+            schema,
+            "pg_catalog" | "information_schema" | "pg_toast" | brand::SCHEMA_NAME
+        ) || schema.starts_with("pg_temp_")
+            || schema.starts_with("pg_toast_temp_")
+        {
+            return false;
+        }
+        self.allowed_schemas
+            .iter()
+            .any(|s| s == "*" || s == schema)
     }
 }
 
@@ -371,22 +399,21 @@ where
     if let Some(spec) = trimmed_non_empty(get, "PGLIVEN_TICKET_KEYS") {
         return parse_ticket_key_spec(&spec, min_len);
     }
-    if dev_mode && let Some(single) = trimmed_non_empty(get, "PGLIVEN_SECRET") {
+    if let Some(single) = trimmed_non_empty(get, "PGLIVEN_SECRET") {
         if single.len() < min_len {
             return Err(ConfigError::InvalidValue {
                 field: "PGLIVEN_SECRET",
                 detail: format!("must be at least {min_len} bytes (run `pgliven keygen`)"),
             });
         }
+        let derived = derive_master_secret_keys(&single);
         let mut keys = HashMap::new();
-        keys.insert("default".to_string(), single.as_bytes().to_vec());
-        return Ok(("default".to_string(), keys));
+        keys.insert(derived.kid.clone(), derived.ticket_key.to_vec());
+        return Ok((derived.kid, keys));
     }
-    Err(ConfigError::Missing(if dev_mode {
-        "PGLIVEN_SECRET (or PGLIVEN_TICKET_KEYS)"
-    } else {
-        "PGLIVEN_TICKET_KEYS"
-    }))
+    Err(ConfigError::Missing(
+        "PGLIVEN_SECRET (or PGLIVEN_TICKET_KEYS)",
+    ))
 }
 
 #[cfg(test)]
@@ -415,10 +442,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_short_secrets_and_trims_admin_secret() {
+    fn rejects_short_secrets_and_derives_separate_hkdf_keys() {
         assert!(parse_ticket_key_spec("k1:short", 16).is_err());
         assert!(parse_ticket_key_spec("k1:only-twenty-bytes!!!", 32).is_err());
 
+        // Short PGLIVEN_SECRET rejected in dev (<16) and prod (<32)
         let env = HashMap::from([
             ("DATABASE_URL", "postgres://localhost/test"),
             ("PGLIVEN_DEV", "1"),
@@ -427,6 +455,40 @@ mod tests {
         let err = Config::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap_err();
         assert!(err.to_string().contains("PGLIVEN_SECRET"), "got: {err}");
 
+        let short_prod = HashMap::from([
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("PGLIVEN_SECRET", "dev-secret-at-least-16-bytes!"),
+        ]);
+        let prod_err =
+            Config::from_lookup(|k| short_prod.get(k).map(|v| (*v).to_string())).unwrap_err();
+        assert!(
+            prod_err.to_string().contains("32 bytes"),
+            "got: {prod_err}"
+        );
+
+        // Single PGLIVEN_SECRET works in production (>= 32 bytes) and defaults to Auto mode
+        let prod_single = HashMap::from([
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("PGLIVEN_SECRET", "prod-master-secret-at-least-32-bytes-long!"),
+        ]);
+        let prod_cfg =
+            Config::from_lookup(|k| prod_single.get(k).map(|v| (*v).to_string())).unwrap();
+        assert_eq!(prod_cfg.bind_addr, "0.0.0.0");
+        assert_eq!(prod_cfg.install_mode, InstallMode::Auto);
+        assert!(prod_cfg.primary_kid.starts_with("s_"));
+        assert_eq!(prod_cfg.primary_kid.len(), 10);
+        // Derived admin secret is distinct from raw PGLIVEN_SECRET and from the ticket key
+        assert_ne!(
+            prod_cfg.admin_secret,
+            "prod-master-secret-at-least-32-bytes-long!"
+        );
+        assert_eq!(prod_cfg.admin_secret.len(), 43);
+        assert!(prod_cfg.is_auto_install_schema_allowed("public"));
+        assert!(!prod_cfg.is_auto_install_schema_allowed("pg_catalog"));
+        assert!(!prod_cfg.is_auto_install_schema_allowed("pgliven"));
+        assert!(!prod_cfg.is_auto_install_schema_allowed("billing"));
+
+        // Dev mode trims whitespace and supports legacy `lazy` alias
         let ok_env = HashMap::from([
             ("DATABASE_URL", "postgres://localhost/test"),
             ("PGLIVEN_DEV", "1"),
@@ -436,8 +498,12 @@ mod tests {
         ]);
         let cfg = Config::from_lookup(|k| ok_env.get(k).map(|v| (*v).to_string())).unwrap();
         assert_eq!(cfg.bind_addr, "127.0.0.1");
-        assert_eq!(cfg.admin_secret, "dev-secret-at-least-16-bytes!");
+        assert_eq!(
+            cfg.admin_secret,
+            derive_master_secret_keys("dev-secret-at-least-16-bytes!").admin_secret
+        );
         assert_eq!(cfg.admin_port, Some(4401));
-        assert_eq!(cfg.install_mode, InstallMode::Lazy);
+        assert_eq!(cfg.install_mode, InstallMode::Auto);
+        assert_eq!(InstallMode::parse("lazy").unwrap(), InstallMode::Auto);
     }
 }

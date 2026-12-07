@@ -138,31 +138,30 @@ const env = await pgliven.query<Task>("SELECT id, title FROM tasks WHERE org_id 
 
 ---
 
-## Production Deployment (Docker)
+## Production Deployment (Docker / Dokploy)
 
-Generate separate rotatable ticket & admin secrets:
+Generate **one** shared secret (ticket encryption and `/poke` / `/revoke` keys are derived separately via HKDF-SHA256):
 
 ```bash
-npx pgliven keygen --prod
-# PGLIVEN_TICKET_KEYS=k1:<32-byte-secret>
-# PGLIVEN_ADMIN_SECRET=<32-byte-secret>
+npx pgliven keygen
+# PGLIVEN_SECRET=<32-byte-secret>
 ```
 
-Build and run the stateless container (no disk volumes required):
+Run the stateless container (no disk volumes required; triggers install automatically on first subscribe and re-sync on boot):
 
 ```bash
-docker build -t pgliven .
 docker run -p 4400:4400 \
   -e DATABASE_URL="postgres://..." \
-  -e PGLIVEN_TICKET_KEYS="k1:..." \
-  -e PGLIVEN_ADMIN_SECRET="..." \
-  -e PGLIVEN_TABLES="orgs,tasks" \
-  pgliven
+  -e PGLIVEN_SECRET="..." \
+  ghcr.io/pgliven/pgliven:latest
 ```
 
-For production hardening:
-- Set `PGLIVEN_ADMIN_PORT=4401` (binds `127.0.0.1` by default) to keep `/poke` and `/revoke` off the public WebSocket port.
-- Prefer DBA-managed migrations over boot DDL? Run `PGLIVEN_TABLES="orgs,tasks" pgliven sql > pgliven_install.sql` and boot with `PGLIVEN_INSTALL_MODE=off` + a least-privilege runtime DB role (`PGLIVEN_RUNTIME_ROLE`).
+In your app, set the same `PGLIVEN_SECRET` plus `PGLIVEN_URL=https://live.yourdomain.com` (the SDK embeds the public URL in each `LiveQueryEnvelope`, so `<PGLivenProvider>` doesn't even need a build-time `NEXT_PUBLIC_PGLIVEN_URL` env var!).
+
+Optional production hardening overrides:
+- Set `PGLIVEN_ADMIN_PORT=4401` (binds `127.0.0.1` by default, or `0.0.0.0` on a private Docker network) + `PGLIVEN_PUBLIC_URL=https://live.yourdomain.com` on your app to keep `/poke` and `/revoke` off the public WebSocket port.
+- Need zero-downtime key rotation? Pass `PGLIVEN_TICKET_KEYS=k2:...,k1:...` and `PGLIVEN_ADMIN_SECRET=...` (via `npx pgliven keygen --split`).
+- Prefer strict boot-only or DBA-managed migrations over `auto` triggers? Set `PGLIVEN_INSTALL_MODE=boot` + `PGLIVEN_TABLES=orgs,tasks`, or run `PGLIVEN_TABLES="orgs,tasks" pgliven sql > pgliven_install.sql` and boot with `PGLIVEN_INSTALL_MODE=off` + `PGLIVEN_RUNTIME_ROLE`.
 
 ---
 
@@ -218,9 +217,9 @@ Measured from a home laptop (~17 ms RTT to AWS Frankfurt) through the Next.js Ap
 
 | Command | Description |
 | --- | --- |
-| `pgliven dev [--port 4400] [--host 127.0.0.1]` | Local dev mode (loads `.env*`, lazy triggers, single `PGLIVEN_SECRET`). |
-| `pgliven serve [--port 4400] [--host 0.0.0.0]` | Production server (strict 32+ byte keys, explicit `PGLIVEN_TABLES` or `off`). |
-| `pgliven keygen [--prod]` | Generates cryptographically random 32-byte secrets for `.env` or production. |
+| `pgliven dev [--port 4400] [--host 127.0.0.1]` | Local dev mode (loads `.env*`, binds `127.0.0.1`, `auto` triggers). |
+| `pgliven serve [--port 4400] [--host 0.0.0.0]` | Production server (32+ byte `PGLIVEN_SECRET`, safe `auto` triggers by default, optional `boot`/`off`). |
+| `pgliven keygen [--split]` | Generates a 32-byte `PGLIVEN_SECRET` (or separate `PGLIVEN_TICKET_KEYS` + `PGLIVEN_ADMIN_SECRET` with `--split` / `--prod`). |
 | `pgliven sql [--env-file ...]` | Prints idempotent SQL to install schema, triggers, and optional role grants. |
 | `pgliven explain --sql "<SELECT ...>"` | Shows whether each referenced table uses `KEYED` or `WILDCARD` invalidation. |
 | `pgliven explain <ticket> [--allow-expired]` | Decrypts and inspects an encrypted Watch Ticket. |
