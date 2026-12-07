@@ -10,6 +10,8 @@ dist/
 
 # Rust
 /server/target/
+/docker-binaries/
+/raw-binaries/
 
 # Env & local state
 .env
