@@ -1,6 +1,6 @@
 {
   "name": "@pgliven/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "description": "Core canonical encoding, HKDF Watch Tickets, and patch engine for PGLiven",
   "sideEffects": false,
