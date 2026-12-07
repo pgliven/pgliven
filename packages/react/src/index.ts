@@ -99,19 +99,28 @@ export function usePGLivenClient(): PGLivenClient | null {
   return useContext(PGLivenContext).client;
 }
 
+export type LiveQueryLoader<T> = (signal: AbortSignal) => Promise<AnyLiveQueryEnvelope<T>>;
+
 export interface UseLiveQueryOptions<T> {
   /** Initial SSR envelope returned by your Server Component or loader (zero-flash hydration). */
   initial?: AnyLiveQueryEnvelope<T>;
-  /** Override PGLiven client (otherwise uses `<PGLivenProvider>` or `wsUrl`). */
+  /** Override PGLiven client (otherwise uses `<PGLivenProvider>`, `wsUrl`, or `envelope.url`). */
   client?: PGLivenClient;
-  /** Direct WebSocket URL if not using `<PGLivenProvider>`. */
+  /** Direct WebSocket URL if not using `<PGLivenProvider>` or `envelope.url`. */
   wsUrl?: string;
   /** Set `false` to pause fetching & subscribing (default `true`). */
   enabled?: boolean;
-  /** Optional custom HTTP fetcher for `url` (defaults to JSON `fetch(url)`). */
+  /** Optional custom HTTP fetcher when first argument is a URL string (defaults to JSON `fetch(url)`). */
   fetcher?: (url: string, signal: AbortSignal) => Promise<AnyLiveQueryEnvelope<T>>;
   /** Optional per-query token renewal callback. */
   renewToken?: RenewTokenFn;
+  /** Dependency list that triggers a reload when using a loader function (e.g. `deps: [orgId]`). */
+  deps?: readonly unknown[];
+  /**
+   * Optional callback invoked when a Server Component envelope's token expires and no URL/loader
+   * was provided (e.g. `() => router.refresh()` or a Server Action returning a fresh envelope).
+   */
+  refresh?: () => Promise<AnyLiveQueryEnvelope<T> | void> | void;
 }
 
 export interface UseLiveQueryResult<T> {
@@ -119,6 +128,17 @@ export interface UseLiveQueryResult<T> {
   isLoading: boolean;
   status: SubscriptionStatus;
   error: LiveError | undefined;
+}
+
+function isEnvelopeInput<T>(val: unknown): val is AnyLiveQueryEnvelope<T> {
+  return (
+    val !== null &&
+    typeof val === "object" &&
+    "liveToken" in val &&
+    typeof (val as { liveToken?: unknown }).liveToken === "string" &&
+    "columns" in val &&
+    Array.isArray((val as { columns?: unknown }).columns)
+  );
 }
 
 async function defaultFetchEnvelope<T>(
@@ -134,16 +154,29 @@ async function defaultFetchEnvelope<T>(
 }
 
 /**
- * Subscribes a React component to a live Postgres query endpoint.
+ * Subscribes a React component to a live Postgres query. Supports 3 zero-boilerplate forms:
  *
- * - Pass `initial` from Next.js SSR / Server Components for instant first-frame rendering
- *   and zero-byte `"subscribed"` confirmation when nothing changed during hydration.
- * - Safe with inline `renewToken`/`fetcher` callbacks, `router.refresh()` updated `initial` props,
- *   and React 18/19 StrictMode double-mounts.
- * - If a ticket expires and no `renewUrl`/`renewToken` is configured, automatically refetches `url`.
+ * 1. **Server Component envelope (zero API routes):**
+ *    `const { data } = useLiveQuery(initialEnvelope);`
+ * 2. **Server Action / tRPC / TanStack Start loader (zero API routes):**
+ *    `const { data } = useLiveQuery(() => getTasks(orgId), { deps: [orgId] });`
+ * 3. **REST API endpoint:**
+ *    `const { data } = useLiveQuery("/api/tasks", { initial });`
  */
 export function useLiveQuery<T = unknown>(
+  envelope: AnyLiveQueryEnvelope<T> | null | undefined,
+  options?: Omit<UseLiveQueryOptions<T>, "initial">,
+): UseLiveQueryResult<T>;
+export function useLiveQuery<T = unknown>(
+  loader: LiveQueryLoader<T>,
+  options?: UseLiveQueryOptions<T>,
+): UseLiveQueryResult<T>;
+export function useLiveQuery<T = unknown>(
   url: string | null | undefined,
+  options?: UseLiveQueryOptions<T>,
+): UseLiveQueryResult<T>;
+export function useLiveQuery<T = unknown>(
+  source: string | AnyLiveQueryEnvelope<T> | LiveQueryLoader<T> | null | undefined,
   options?: UseLiveQueryOptions<T>,
 ): UseLiveQueryResult<T> {
   const ctx = useContext(PGLivenContext);
@@ -151,53 +184,70 @@ export function useLiveQuery<T = unknown>(
   const ctxDefaultsRef = useRef(ctx.defaults);
   ctxDefaultsRef.current = ctx.defaults;
   const enabled = options?.enabled ?? true;
-  const initial = options?.initial;
+
+  const sourceIsEnvelope = isEnvelopeInput<T>(source);
+  const sourceIsLoader = typeof source === "function";
+  const url = typeof source === "string" ? source : null;
+  const initial = sourceIsEnvelope ? source : options?.initial;
+
+  // Stable key representing the logical query source identity (URL string, loader deps, or direct envelope).
+  const depsKey = sourceIsLoader ? JSON.stringify(options?.deps ?? []) : undefined;
+  const sourceKey = sourceIsEnvelope
+    ? "__envelope__"
+    : sourceIsLoader
+      ? `__loader__:${depsKey}`
+      : (url ?? "__none__");
 
   // Keep callbacks in refs so inline arrows NEVER trigger effect teardown/resubscribe loops!
   const renewTokenRef = useRef(options?.renewToken);
   renewTokenRef.current = options?.renewToken;
   const fetcherRef = useRef(options?.fetcher ?? defaultFetchEnvelope);
   fetcherRef.current = options?.fetcher ?? defaultFetchEnvelope;
+  const loaderRef = useRef<LiveQueryLoader<T> | null>(sourceIsLoader ? source : null);
+  loaderRef.current = sourceIsLoader ? source : null;
+  const refreshRef = useRef(options?.refresh);
+  refreshRef.current = options?.refresh;
 
   const initialHydrated = useMemo(
     () => (initial ? hydrateEnvelope<T>(initial) : undefined),
     [initial],
   );
 
+  const hasRemoteSource = Boolean(url) || sourceIsLoader;
   const [data, setData] = useState<T[]>(() => initialHydrated?.data ?? []);
   const [isLoading, setIsLoading] = useState<boolean>(
-    () => !initialHydrated && Boolean(url) && enabled,
+    () => !initialHydrated && hasRemoteSource && enabled,
   );
   const [status, setStatus] = useState<SubscriptionStatus>("connecting");
   const [error, setError] = useState<LiveError | undefined>(undefined);
   const [refetchNonce, setRefetchNonce] = useState(0);
 
-  // Track which `initial.liveToken` + `url` pair we've already consumed so URL switches fetch
-  // the new URL without painting 1 stale frame of the previous tenant's rows, and reset
+  // Track which `initial.liveToken` + `sourceKey` pair we've already consumed so switching orgs/URLs
+  // fetches cleanly without painting 1 stale frame of the previous tenant's rows, and resets
   // `refetchNonce` so later `router.refresh()` updates are never ignored!
-  const [tracked, setTracked] = useState<{ token: string | undefined; url: string | null | undefined }>(
-    () => ({ token: initialHydrated?.liveToken, url }),
+  const [tracked, setTracked] = useState<{ token: string | undefined; sourceKey: string }>(
+    () => ({ token: initialHydrated?.liveToken, sourceKey }),
   );
   const initialToken = initialHydrated?.liveToken;
-  if (tracked.token !== initialToken || tracked.url !== url) {
-    setTracked({ token: initialToken, url });
+  if (tracked.token !== initialToken || tracked.sourceKey !== sourceKey) {
+    setTracked({ token: initialToken, sourceKey });
     setRefetchNonce(0);
     setError(undefined);
     if (initialHydrated && initialToken !== tracked.token) {
       setData(initialHydrated.data);
       setIsLoading(false);
-    } else if (url !== tracked.url) {
+    } else if (sourceKey !== tracked.sourceKey) {
       setData([]);
-      setIsLoading(Boolean(url) && enabled);
+      setIsLoading(hasRemoteSource && enabled);
     }
   }
 
-  const initialUrlOnTokenRef = useRef<{ token: string | undefined; url: string | null | undefined }>({
+  const initialSourceKeyOnTokenRef = useRef<{ token: string | undefined; sourceKey: string }>({
     token: initialToken,
-    url,
+    sourceKey,
   });
-  if (initialToken !== initialUrlOnTokenRef.current.token) {
-    initialUrlOnTokenRef.current = { token: initialToken, url };
+  if (initialToken !== initialSourceKeyOnTokenRef.current.token) {
+    initialSourceKeyOnTokenRef.current = { token: initialToken, sourceKey };
   }
 
   const explicitClient = useMemo<PGLivenClient | null>(() => {
@@ -244,13 +294,37 @@ export function useLiveQuery<T = unknown>(
         ? (oldTok: string) => renewTokenRef.current!(oldTok)
         : undefined;
 
-      const sub = targetClient.subscribe<T>(hydrated, {
-        renewToken: renewFn,
-        onExpired: url
+      const handleExpired =
+        hasRemoteSource
           ? () => {
               if (!cancelled) setRefetchNonce((n) => n + 1);
             }
-          : undefined,
+          : refreshRef.current
+            ? () => {
+                if (cancelled) return;
+                void Promise.resolve(refreshRef.current?.())
+                  .then((nextEnv) => {
+                    if (!cancelled && nextEnv && isEnvelopeInput<T>(nextEnv)) {
+                      activeUnsub?.();
+                      activeUnsub = null;
+                      attach(nextEnv);
+                    }
+                  })
+                  .catch((err) => {
+                    if (!cancelled) {
+                      setStatus("error");
+                      setError({
+                        code: "REFRESH_ERROR",
+                        message: err instanceof Error ? err.message : "Failed to refresh query",
+                      });
+                    }
+                  });
+              }
+            : undefined;
+
+      const sub = targetClient.subscribe<T>(hydrated, {
+        renewToken: renewFn,
+        onExpired: handleExpired,
       });
 
       const offData = sub.onData((nextRows) => {
@@ -273,7 +347,7 @@ export function useLiveQuery<T = unknown>(
     const useInitial =
       refetchNonce === 0 &&
       initialHydrated !== undefined &&
-      initialUrlOnTokenRef.current.url === url;
+      initialSourceKeyOnTokenRef.current.sourceKey === sourceKey;
 
     if (useInitial) {
       attach(initialHydrated);
@@ -292,6 +366,20 @@ export function useLiveQuery<T = unknown>(
             message: err instanceof Error ? err.message : "Failed to fetch query",
           });
         });
+    } else if (sourceIsLoader && loaderRef.current) {
+      setIsLoading(true);
+      setError(undefined);
+      Promise.resolve(loaderRef.current(abort.signal))
+        .then((env) => attach(env))
+        .catch((err) => {
+          if (cancelled || abort.signal.aborted) return;
+          setIsLoading(false);
+          setStatus("error");
+          setError({
+            code: "FETCH_ERROR",
+            message: err instanceof Error ? err.message : "Failed to load query",
+          });
+        });
     }
 
     return () => {
@@ -299,7 +387,7 @@ export function useLiveQuery<T = unknown>(
       abort.abort();
       activeUnsub?.();
     };
-  }, [url, enabled, explicitClient, initialToken, refetchNonce]);
+  }, [sourceKey, enabled, explicitClient, initialToken, refetchNonce]);
 
   return { data, isLoading, status, error };
 }

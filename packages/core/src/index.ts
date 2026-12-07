@@ -27,6 +27,7 @@ export type {
   ColumnDescriptor,
   LiveQueryEnvelope,
   PatchOp,
+  RelationDescriptor,
   RlsContext,
   ServerMessage,
   TicketPayload,

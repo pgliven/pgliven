@@ -17,49 +17,76 @@ import {
 import {
   assertSupportedDrizzleQuery,
   extractDrizzleColumns,
+  isDrizzleRelationalQuery,
+  type DrizzleLiveQueryLike,
+  type DrizzleRelationalQueryLike,
   type DrizzleSelectQueryLike,
 } from "./fields.js";
+import {
+  adaptPostgresJsClient,
+  isPostgresJsClient,
+  type PostgresJsSqlLike,
+} from "./postgres-js.js";
 import { wrapDrizzleDb, type WrapDrizzleOptions } from "./wrap.js";
 
-export { assertSupportedDrizzleQuery, extractDrizzleColumns, wrapDrizzleDb };
+export {
+  adaptPostgresJsClient,
+  assertSupportedDrizzleQuery,
+  extractDrizzleColumns,
+  isDrizzleRelationalQuery,
+  isPostgresJsClient,
+  wrapDrizzleDb,
+};
 export { toLiveResponse, toWireEnvelope } from "@pgliven/core";
-export type { DrizzleSelectQueryLike, WrapDrizzleOptions };
+export type {
+  DrizzleLiveQueryLike,
+  DrizzleRelationalQueryLike,
+  DrizzleSelectQueryLike,
+  PostgresJsSqlLike,
+  WrapDrizzleOptions,
+};
 export type {
   AnyLiveQueryEnvelope,
   ColumnDescriptor,
   LiveQueryEnvelope,
+  RelationDescriptor,
   RlsContext,
   WireLiveQueryEnvelope,
 } from "@pgliven/core";
 
 export interface DrizzlePGLivenConfig extends PGLivenServerConfig {
-  /** Default `pg.Pool` used to execute canonical read-only SQL queries. */
-  pool?: PgConnectable;
+  /** Default `pg.Pool` or `postgres.js` client used to execute canonical read-only SQL queries. */
+  pool?: PgConnectable | PostgresJsSqlLike;
 }
 
 export interface DrizzleLiveQueryOptions extends LiveQueryOptions {
-  /** Override pool (falls back to `config.pool` or `query.session.client` if available). */
-  pool?: PgConnectable;
+  /** Override pool/client (falls back to `config.pool` or `query.session.client` if available). */
+  pool?: PgConnectable | PostgresJsSqlLike;
 }
 
-/** Extracts the typed row element type `T` from a Drizzle `PromiseLike<T[]>` query builder. */
-export type InferDrizzleRow<Q> = Q extends PromiseLike<Array<infer Row>> ? Row : Record<string, unknown>;
+/** Extracts the typed row element type `T` from Drizzle `select()`, `findMany()`, or `findFirst()` builders. */
+export type InferDrizzleRow<Q> = Q extends PromiseLike<Array<infer Row>>
+  ? Row
+  : Q extends PromiseLike<infer MaybeRow>
+    ? NonNullable<MaybeRow>
+    : Record<string, unknown>;
 
 export interface DrizzlePGLivenClient {
   readonly server: PGLivenServerClient;
   /**
-   * Executes a Drizzle `db.select().from(...)` query through PGLiven's canonical read-only Postgres path,
-   * computes the exact SSR hash, mints an encrypted Watch Ticket, and returns a JSON-safe, RSC-safe
-   * `{ rows, data, liveToken, expiresAt, columns, pk }`.
+   * Executes a Drizzle query (`db.select().from(...)`, `db.query.*.findMany()`, or `db.query.*.findFirst()`)
+   * through PGLiven's canonical read-only Postgres path, computes the exact SSR hash, mints an encrypted
+   * Watch Ticket, and returns a JSON-safe, RSC-safe `{ rows, data, liveToken, expiresAt, columns, pk, url }`.
    */
-  query<Q extends DrizzleSelectQueryLike & PromiseLike<unknown[]>>(
+  query<Q extends DrizzleLiveQueryLike & PromiseLike<unknown>>(
     drizzleQuery: Q,
     options?: DrizzleLiveQueryOptions,
   ): Promise<LiveQueryEnvelope<InferDrizzleRow<Q>>>;
   /** Serializes an envelope as a compact, BigInt-safe JSON `Response` with `Cache-Control: no-store`. */
   json<T>(envelope: AnyLiveQueryEnvelope<T>, init?: ResponseInit): Response;
   /**
-   * Wraps a Drizzle `db` instance so writes & committed transactions automatically call `POST /poke`.
+   * Wraps a Drizzle `db` instance (`node-postgres` or `postgres.js`) so writes & committed
+   * transactions automatically call `POST /poke`.
    */
   wrap<TDb extends object>(db: TDb, options?: WrapDrizzleOptions): TDb;
   poke(opts?: PokeOptions): Promise<void>;
@@ -68,42 +95,46 @@ export interface DrizzlePGLivenClient {
   revoke(tags: string[], ttlSecs?: number): Promise<void>;
 }
 
-function tryExtractPoolFromDrizzleObj(obj: unknown): PgConnectable | undefined {
-  if (!obj || typeof obj !== "object") return undefined;
-  const direct = (obj as { $client?: unknown }).$client;
+function toPgConnectable(candidate: unknown): PgConnectable | undefined {
+  if (!candidate) return undefined;
   if (
-    direct &&
-    typeof direct === "object" &&
-    "connect" in direct &&
-    typeof (direct as PgConnectable).connect === "function"
+    typeof candidate === "object" &&
+    "connect" in candidate &&
+    typeof (candidate as PgConnectable).connect === "function"
   ) {
-    return direct as PgConnectable;
+    return candidate as PgConnectable;
   }
-  const session = (obj as { session?: { client?: unknown } }).session;
-  const client = session?.client;
-  if (
-    client &&
-    typeof client === "object" &&
-    "connect" in client &&
-    typeof (client as PgConnectable).connect === "function"
-  ) {
-    return client as PgConnectable;
+  if (isPostgresJsClient(candidate)) {
+    return adaptPostgresJsClient(candidate);
   }
   return undefined;
 }
 
+function tryExtractPoolFromDrizzleObj(obj: unknown): PgConnectable | undefined {
+  if (!obj) return undefined;
+  const directSelf = toPgConnectable(obj);
+  if (directSelf) return directSelf;
+  if (typeof obj !== "object") return undefined;
+
+  const direct = toPgConnectable((obj as { $client?: unknown }).$client);
+  if (direct) return direct;
+
+  const session = (obj as { session?: { client?: unknown } }).session;
+  return toPgConnectable(session?.client);
+}
+
 /**
- * Creates a PGLiven helper tailored for Drizzle ORM (`drizzle-orm/node-postgres`).
+ * Creates a PGLiven helper tailored for Drizzle ORM (`drizzle-orm/node-postgres` and `drizzle-orm/postgres-js`).
  *
- * Simple 1-line setup (reads `PGLIVEN_URL` and `PGLIVEN_SECRET`/`PGLIVEN_TICKET_KEYS` from env automatically):
+ * Simple 1-line setup (reads `PGLIVEN_URL` and `PGLIVEN_SECRET` from env automatically):
  * ```ts
  * export const pgliven = createPGLiven(rawDb);
  * export const db = pgliven.wrap(rawDb);
  * ```
- * Or pass an explicit config object `{ pool, url, ticketKeys, adminSecret }`.
+ * Or pass an explicit config object `{ pool, url, secret, publicUrl }`.
  */
 export function createPGLiven(
-  dbOrConfig: DrizzlePGLivenConfig | { $client?: unknown; session?: unknown } = {},
+  dbOrConfig: DrizzlePGLivenConfig | PostgresJsSqlLike | { $client?: unknown; session?: unknown } = {},
 ): DrizzlePGLivenClient {
   const extractedPool = tryExtractPoolFromDrizzleObj(dbOrConfig);
   const config: DrizzlePGLivenConfig = extractedPool
@@ -111,21 +142,21 @@ export function createPGLiven(
     : (dbOrConfig as DrizzlePGLivenConfig);
 
   const server = createPGLivenServer(config);
-  const defaultPool = config.pool;
+  const defaultPool = toPgConnectable(config.pool);
 
   return {
     server,
-    async query<Q extends DrizzleSelectQueryLike & PromiseLike<unknown[]>>(
+    async query<Q extends DrizzleLiveQueryLike & PromiseLike<unknown>>(
       drizzleQuery: Q,
       options?: DrizzleLiveQueryOptions,
     ): Promise<LiveQueryEnvelope<InferDrizzleRow<Q>>> {
       assertSupportedDrizzleQuery(drizzleQuery);
 
       const targetPool =
-        options?.pool ?? defaultPool ?? tryExtractPoolFromDrizzleObj(drizzleQuery);
+        toPgConnectable(options?.pool) ?? defaultPool ?? tryExtractPoolFromDrizzleObj(drizzleQuery);
       if (!targetPool) {
         throw new Error(
-          "createPGLiven.query() could not find a `pg.Pool`. Pass `db` or `{ pool }` to `createPGLiven(...)`, or pass `options.pool`.",
+          "createPGLiven.query() could not find a Postgres client (`pg.Pool` or `postgres.js`). Pass `db` or `{ pool }` to `createPGLiven(...)`, or pass `options.pool`.",
         );
       }
 
@@ -140,9 +171,10 @@ export function createPGLiven(
 
       return runLivePgQuery<InferDrizzleRow<Q>>(server, targetPool, sql, params, {
         ...options,
+        pool: undefined,
         pk,
         columns: meta.columns.length > 0 ? meta.columns : undefined,
-      });
+      } as LiveQueryOptions & { columns?: import("@pgliven/core").ColumnDescriptor[] });
     },
     json: (envelope, init) => toLiveResponse(envelope, init),
     wrap<TDb extends object>(db: TDb, options?: WrapDrizzleOptions): TDb {

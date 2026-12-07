@@ -1,4 +1,4 @@
-import type { ColumnDescriptor } from "@pgliven/core";
+import type { ColumnDescriptor, RelationDescriptor } from "@pgliven/core";
 
 const SYM_IS_TABLE = Symbol.for("drizzle:IsDrizzleTable");
 const SYM_COLUMNS = Symbol.for("drizzle:Columns");
@@ -20,6 +20,19 @@ interface DrizzleJoinLike {
   table?: unknown;
 }
 
+interface DrizzleRelationalSelectionItem {
+  dbKey: string;
+  tsKey: string;
+  field: unknown;
+  relationTableTsKey?: string;
+  isJson: boolean;
+  selection: DrizzleRelationalSelectionItem[];
+}
+
+interface DrizzleRelationalTableConfig {
+  relations?: Record<string, { constructor?: { name?: string } }>;
+}
+
 /** Minimal structural shape of a Drizzle `SELECT` query builder (`db.select().from(...)`). */
 export interface DrizzleSelectQueryLike<TResult = unknown[]> {
   toSQL(): { sql: string; params: unknown[] };
@@ -30,6 +43,31 @@ export interface DrizzleSelectQueryLike<TResult = unknown[]> {
   readonly _?: {
     readonly result?: TResult;
   };
+}
+
+/** Minimal structural shape of a Drizzle relational query (`db.query.*.findMany()` / `findFirst()`). */
+export interface DrizzleRelationalQueryLike {
+  toSQL(): { sql: string; params: unknown[] };
+  _getQuery(): {
+    tableTsKey?: string;
+    selection: DrizzleRelationalSelectionItem[];
+  };
+  schema?: Record<string, DrizzleRelationalTableConfig>;
+  tableConfig?: DrizzleRelationalTableConfig;
+  mode?: "many" | "first";
+}
+
+export type DrizzleLiveQueryLike = DrizzleSelectQueryLike | DrizzleRelationalQueryLike;
+
+export function isDrizzleRelationalQuery(query: unknown): query is DrizzleRelationalQueryLike {
+  return (
+    query !== null &&
+    typeof query === "object" &&
+    "_getQuery" in query &&
+    typeof (query as { _getQuery?: unknown })._getQuery === "function" &&
+    "toSQL" in query &&
+    typeof (query as { toSQL?: unknown }).toSQL === "function"
+  );
 }
 
 export interface ExtractedDrizzleMeta {
@@ -145,15 +183,126 @@ function getCompositePkColumns(table: unknown): Set<unknown> {
   return pks;
 }
 
+function resolveRelationMode(
+  tableConfig: DrizzleRelationalTableConfig | undefined,
+  relKey: string,
+): "one" | "many" {
+  const rel = tableConfig?.relations?.[relKey];
+  const ctorName = rel?.constructor?.name ?? "";
+  if (ctorName === "One") return "one";
+  return "many";
+}
+
+function extractRelationalSelection(
+  selection: DrizzleRelationalSelectionItem[],
+  tableConfig: DrizzleRelationalTableConfig | undefined,
+  schema: Record<string, DrizzleRelationalTableConfig> | undefined,
+  compositePkCache: Map<unknown, Set<unknown>>,
+  collectAutoPk: boolean,
+): ExtractedDrizzleMeta {
+  const columns: ColumnDescriptor[] = [];
+  const autoPkIndices: number[] = [];
+
+  const isPkColumn = (col: DrizzleColumnLike): boolean => {
+    if (col.primary === true) return true;
+    if (!col.table) return false;
+    let set = compositePkCache.get(col.table);
+    if (!set) {
+      set = getCompositePkColumns(col.table);
+      compositePkCache.set(col.table, set);
+    }
+    return set.has(col);
+  };
+
+  for (let i = 0; i < selection.length; i++) {
+    const item = selection[i]!;
+    if (item.isJson) {
+      const mode = resolveRelationMode(tableConfig, item.tsKey);
+      const childTableConfig = item.relationTableTsKey
+        ? schema?.[item.relationTableTsKey]
+        : undefined;
+      const nested = extractRelationalSelection(
+        item.selection ?? [],
+        childTableConfig,
+        schema,
+        compositePkCache,
+        false,
+      );
+      const relation: RelationDescriptor = {
+        mode,
+        columns: nested.columns,
+      };
+      columns.push({
+        index: i,
+        path: [item.tsKey],
+        pgType: "json",
+        relation,
+      });
+    } else if (isDrizzleColumn(item.field)) {
+      columns.push({
+        index: i,
+        path: [item.tsKey],
+        pgType: "",
+        jsMode: inferColumnJsMode(item.field),
+      });
+      if (collectAutoPk && isPkColumn(item.field)) {
+        autoPkIndices.push(i);
+      }
+    } else if (
+      item.field &&
+      typeof item.field === "object" &&
+      "sql" in item.field &&
+      isDrizzleSqlExpr((item.field as { sql?: unknown }).sql)
+    ) {
+      const sqlExpr = (item.field as { sql: { decoder?: { mapFromDriverValue?: unknown } } }).sql;
+      columns.push({
+        index: i,
+        path: [item.tsKey],
+        pgType: "",
+        jsMode: inferSqlExprJsMode(sqlExpr, item.tsKey),
+      });
+    } else if (isDrizzleSqlExpr(item.field)) {
+      columns.push({
+        index: i,
+        path: [item.tsKey],
+        pgType: "",
+        jsMode: inferSqlExprJsMode(item.field, item.tsKey),
+      });
+    } else {
+      columns.push({
+        index: i,
+        path: [item.tsKey],
+        pgType: "",
+        jsMode: "default",
+      });
+    }
+  }
+
+  return { columns, autoPkIndices };
+}
+
 /**
- * Walks Drizzle's `query.config.fields` tree in exact SQL projection order, producing positional
- * `ColumnDescriptor`s:
- * - Expands Drizzle `Table` objects in `select({ task: tasks, org: orgs })` cleanly.
- * - Matches Drizzle's exact `Date` (UTC vs tz), `bigint({ mode: "number" | "bigint" })`, and `.mapWith(Number)`.
- * - Marks outer-joined (`LEFT`/`RIGHT`/`FULL`) table groups as `nullableGroup` so unmatched joins map to `null`.
- * - Auto-discovers both `.primaryKey()` and composite `primaryKey({ columns })`!
+ * Walks Drizzle's query metadata in exact SQL projection order, producing positional
+ * `ColumnDescriptor`s for BOTH:
+ * - `db.select().from(...)` (flat selects, joins, `LEFT JOIN` nullable groups, `.mapWith(...)`)
+ * - `db.query.*.findMany({ with: ... })` / `findFirst()` (arbitrarily nested `one` & `many` relations!)
+ *
+ * Also auto-discovers both `.primaryKey()` and composite `primaryKey({ columns })`!
  */
-export function extractDrizzleColumns(query: DrizzleSelectQueryLike): ExtractedDrizzleMeta {
+export function extractDrizzleColumns(query: DrizzleLiveQueryLike): ExtractedDrizzleMeta {
+  if (isDrizzleRelationalQuery(query)) {
+    const built = query._getQuery();
+    const rootTableConfig =
+      query.tableConfig ?? (built.tableTsKey ? query.schema?.[built.tableTsKey] : undefined);
+    return extractRelationalSelection(
+      built.selection ?? [],
+      rootTableConfig,
+      query.schema,
+      new Map(),
+      true,
+    );
+  }
+
   const fields = query.config?.fields;
   if (!fields || typeof fields !== "object") {
     return { columns: [], autoPkIndices: [] };
@@ -242,25 +391,24 @@ export function extractDrizzleColumns(query: DrizzleSelectQueryLike): ExtractedD
 }
 
 /**
- * Rejects Drizzle's relational query API (`db.query.*.findMany()`) with a clear actionable error in V1.
+ * Validates that the supplied object is a supported Drizzle live query builder
+ * (`db.select().from(...)` or `db.query.*.findMany()` / `findFirst()`).
  */
 export function assertSupportedDrizzleQuery(
   query: unknown,
-): asserts query is DrizzleSelectQueryLike {
+): asserts query is DrizzleLiveQueryLike {
   if (!query || typeof query !== "object") {
     throw new Error(
-      "pgliven.query() expects a Drizzle SELECT query builder (e.g. db.select().from(table))",
+      "pgliven.query() expects a Drizzle query builder (e.g. `db.select().from(table)` or `db.query.table.findMany()`)",
     );
   }
 
-  const ctorName = (query as { constructor?: { name?: string } }).constructor?.name ?? "";
   if (
-    ctorName.includes("RelationalQuery") ||
     !("toSQL" in query) ||
     typeof (query as { toSQL?: unknown }).toSQL !== "function"
   ) {
     throw new Error(
-      "Drizzle relational queries (`db.query.*.findMany()`) are not supported in PGLiven V1 because they use lateral JSON subqueries. Use `db.select().from(...)` (with `.leftJoin()` / `.innerJoin()` as needed) instead.",
+      "pgliven.query() expects a Drizzle query with `.toSQL()` (e.g. `db.select().from(table)` or `db.query.table.findMany()`).",
     );
   }
 }

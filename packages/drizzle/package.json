@@ -23,13 +23,23 @@
   },
   "peerDependencies": {
     "drizzle-orm": ">=0.30.0",
-    "pg": "^8.11.0"
+    "pg": "^8.11.0",
+    "postgres": "^3.4.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    },
+    "postgres": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@pgliven/client": "workspace:*",
     "@types/pg": "^8.11.10",
     "drizzle-orm": "^0.41.0",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "postgres": "^4.2.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

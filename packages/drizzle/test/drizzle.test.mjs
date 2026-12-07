@@ -20,9 +20,11 @@ import {
   timestamp,
   uuid,
 } from "drizzle-orm/pg-core";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq, relations, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { drizzle as drizzlePostgresJs } from "drizzle-orm/postgres-js";
 import pg from "pg";
+import postgres from "postgres";
 
 import {
   assertSupportedDrizzleQuery,
@@ -57,8 +59,18 @@ const sdkTasks = pgTable("sdk_e2e_tasks", {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
 });
 
-test("extractDrizzleColumns handles flat, aliased, and joined queries + rejects db.query.*", () => {
-  const mockDb = drizzle.mock({ schema: { sdkOrgs, sdkTasks } });
+const sdkOrgsRelations = relations(sdkOrgs, ({ many }) => ({
+  tasks: many(sdkTasks),
+}));
+
+const sdkTasksRelations = relations(sdkTasks, ({ one }) => ({
+  org: one(sdkOrgs, { fields: [sdkTasks.orgId], references: [sdkOrgs.id] }),
+}));
+
+test("extractDrizzleColumns handles flat, joined, and relational db.query.* queries", () => {
+  const mockDb = drizzle.mock({
+    schema: { sdkOrgs, sdkTasks, sdkOrgsRelations, sdkTasksRelations },
+  });
 
   const flat = mockDb.select().from(sdkTasks);
   const flatMeta = extractDrizzleColumns(flat);
@@ -115,10 +127,24 @@ test("extractDrizzleColumns handles flat, aliased, and joined queries + rejects 
   const customTbl = pgTable("sdk_custom", { id: integer("id").primaryKey(), amt: customCents("amt") });
   assert.throws(() => extractDrizzleColumns(mockDb.select().from(customTbl)), /customType/i);
 
-  assert.throws(
-    () => assertSupportedDrizzleQuery({ constructor: { name: "PgRelationalQuery" } }),
-    /relational queries/i,
-  );
+  // Relational db.query.*.findMany() & findFirst() are supported and extract nested relation metadata
+  const relMany = mockDb.query.sdkOrgs.findMany({ with: { tasks: true } });
+  assertSupportedDrizzleQuery(relMany);
+  const relManyMeta = extractDrizzleColumns(relMany);
+  assert.deepEqual(relManyMeta.autoPkIndices, [0]);
+  assert.equal(relManyMeta.columns[2].path.join("."), "tasks");
+  assert.equal(relManyMeta.columns[2].relation?.mode, "many");
+  assert.equal(relManyMeta.columns[2].relation?.columns[9].jsMode, "date");
+
+  const relFirst = mockDb.query.sdkTasks.findFirst({ with: { org: true } });
+  assertSupportedDrizzleQuery(relFirst);
+  const relFirstMeta = extractDrizzleColumns(relFirst);
+  assert.deepEqual(relFirstMeta.autoPkIndices, [0]);
+  assert.equal(relFirstMeta.columns[10].path.join("."), "org");
+  assert.equal(relFirstMeta.columns[10].relation?.mode, "one");
+
+  // Non-query objects without toSQL still throw cleanly
+  assert.throws(() => assertSupportedDrizzleQuery({}), /toSQL/i);
 });
 
 test("wrapDrizzleDb pokes on write & commit, never on rollback", async () => {
@@ -506,5 +532,138 @@ test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live 
       .query("DROP TABLE IF EXISTS sdk_e2e_tasks, sdk_e2e_orgs CASCADE")
       .catch(() => {});
     await pool.end();
+  }
+});
+
+test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_SECRET + auto triggers", async () => {
+  const pgSql = postgres(DB_URL, { max: 4 });
+  const port = 4900 + Math.floor(Math.random() * 400);
+  const serverUrl = `http://127.0.0.1:${port}`;
+  const masterSecret = "e2e-single-master-secret-at-least-32-bytes!!";
+  let serverProc = null;
+  let wsClient = null;
+
+  try {
+    await pgSql.unsafe(`
+      DROP TABLE IF EXISTS sdk_e2e_tasks, sdk_e2e_orgs CASCADE;
+      CREATE TABLE sdk_e2e_orgs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL
+      );
+      CREATE TABLE sdk_e2e_tasks (
+        id INT PRIMARY KEY,
+        org_id TEXT NOT NULL REFERENCES sdk_e2e_orgs(id) ON DELETE CASCADE,
+        ext_uuid UUID NOT NULL,
+        title TEXT NOT NULL,
+        done BOOLEAN NOT NULL DEFAULT FALSE,
+        big_count BIGINT NOT NULL,
+        price NUMERIC(10, 2) NOT NULL,
+        tags TEXT[] NOT NULL,
+        meta JSONB,
+        created_at TIMESTAMPTZ NOT NULL
+      );
+      INSERT INTO sdk_e2e_orgs (id, name) VALUES ('acme', 'Acme Corp');
+      INSERT INTO sdk_e2e_tasks (id, org_id, ext_uuid, title, done, big_count, price, tags, meta, created_at) VALUES
+        (1, 'acme', '550e8400-e29b-41d4-a716-446655440000', 'Initial task', false, 9007199254740993, 19.95, ARRAY['v2'], '{"ok":true}'::jsonb, '2026-12-07T10:00:00.123456Z');
+    `);
+
+    // Boot server in PRODUCTION mode with ONLY DATABASE_URL + PGLIVEN_SECRET (no PGLIVEN_TABLES!)
+    serverProc = spawn(pglivenBin, ["serve"], {
+      env: {
+        ...process.env,
+        DATABASE_URL: DB_URL,
+        PGLIVEN_PORT: String(port),
+        PGLIVEN_SECRET: masterSecret,
+        PGLIVEN_POLL_INTERVAL_MS: "500",
+        PGLIVEN_DEBOUNCE_MS: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await waitForHealth(serverUrl);
+
+    const schema = { sdkOrgs, sdkTasks, sdkOrgsRelations, sdkTasksRelations };
+    const rawPgJsDb = drizzlePostgresJs(pgSql, { schema });
+    const pgliven = createPGLiven({
+      pool: pgSql,
+      url: serverUrl,
+      secret: masterSecret,
+    });
+    const db = pgliven.wrap(rawPgJsDb);
+
+    // 1. Drizzle db.query.*.findMany({ with: { tasks: true } }) over postgres.js!
+    const orgsEnv = await pgliven.query(
+      rawPgJsDb.query.sdkOrgs.findMany({
+        with: { tasks: true },
+      }),
+    );
+    assert.equal(orgsEnv.url, serverUrl);
+    assert.equal(orgsEnv.data.length, 1);
+    assert.equal(orgsEnv.data[0].id, "acme");
+    assert.equal(orgsEnv.data[0].name, "Acme Corp");
+    assert.equal(orgsEnv.data[0].tasks.length, 1);
+    assert.equal(orgsEnv.data[0].tasks[0].title, "Initial task");
+    assert.ok(orgsEnv.data[0].tasks[0].createdAt instanceof Date);
+
+    // 2. Drizzle db.query.*.findFirst({ with: { org: true } }) over postgres.js!
+    const firstTaskEnv = await pgliven.query(
+      rawPgJsDb.query.sdkTasks.findFirst({
+        where: eq(sdkTasks.id, 1),
+        with: { org: true },
+      }),
+    );
+    assert.equal(firstTaskEnv.data.length, 1);
+    assert.equal(firstTaskEnv.data[0].org?.name, "Acme Corp");
+
+    // 3. Subscribe live via WebSocket (auto-installs triggers on sdk_e2e_orgs & sdk_e2e_tasks!)
+    wsClient = createPGLivenClient({
+      url: orgsEnv.url,
+      visibilityPauseMs: 0,
+      renewIntervalMs: 0,
+    });
+    const orgsSub = wsClient.subscribe(orgsEnv);
+    const firstSub = wsClient.subscribe(firstTaskEnv);
+    await waitForCondition(() => orgsSub.getStatus() === "live", 4000, "orgsSub live");
+    await waitForCondition(() => firstSub.getStatus() === "live", 4000, "firstSub live");
+
+    // 4. Write via wrapped postgres.js Drizzle db -> live updates BOTH relational queries!
+    await db.insert(sdkTasks).values({
+      id: 2,
+      orgId: "acme",
+      extUuid: "660e8400-e29b-41d4-a716-446655440000",
+      title: "Second live task",
+      done: true,
+      bigCount: 42n,
+      price: "5.00",
+      tags: ["live"],
+      meta: null,
+      createdAt: new Date("2026-12-07T12:00:00Z"),
+    });
+    await waitForCondition(
+      () => orgsSub.getData()[0]?.tasks?.length === 2,
+      4000,
+      "orgsSub live nested tasks update",
+    );
+    const titles = orgsSub.getData()[0].tasks.map((t) => t.title).sort();
+    assert.deepEqual(titles, ["Initial task", "Second live task"]);
+
+    // 5. Updating parent org name pushes live update to child findFirst({ with: { org: true } })!
+    await db.update(sdkOrgs).set({ name: "Acme Renamed" }).where(eq(sdkOrgs.id, "acme"));
+    await waitForCondition(
+      () => firstSub.getData()[0]?.org?.name === "Acme Renamed",
+      4000,
+      "firstSub live parent org rename",
+    );
+
+    orgsSub.unsubscribe();
+    firstSub.unsubscribe();
+  } finally {
+    wsClient?.close();
+    if (serverProc && !serverProc.killed) {
+      serverProc.kill("SIGTERM");
+    }
+    await pgSql
+      .unsafe("DROP TABLE IF EXISTS sdk_e2e_tasks, sdk_e2e_orgs CASCADE")
+      .catch(() => {});
+    await pgSql.end();
   }
 });

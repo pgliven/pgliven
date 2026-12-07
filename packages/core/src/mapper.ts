@@ -15,6 +15,18 @@ export function hydrateCell(value: unknown, col: ColumnDescriptor): unknown {
   if (value === null || value === undefined) {
     return null;
   }
+  if (col.relation) {
+    if (col.relation.mode === "many") {
+      if (!Array.isArray(value)) return [];
+      return value.map((item) =>
+        Array.isArray(item) ? mapRowToObject(item, col.relation!.columns) : item,
+      );
+    }
+    if (Array.isArray(value)) {
+      return mapRowToObject(value, col.relation.columns);
+    }
+    return value;
+  }
   switch (col.jsMode) {
     case "date": {
       if (typeof value === "string") {

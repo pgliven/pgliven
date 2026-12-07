@@ -1,3 +1,9 @@
+export interface RelationDescriptor {
+  /** `"one"` hydrates a positional JSON array into one object (or `null`); `"many"` hydrates an array of positional arrays into `object[]`. */
+  mode: "one" | "many";
+  columns: ColumnDescriptor[];
+}
+
 export interface ColumnDescriptor {
   /** Positional column index in Postgres result rows. */
   index: number;
@@ -19,6 +25,11 @@ export interface ColumnDescriptor {
    * instead of `{ id: null, ... }` — matching Drizzle ORM semantics!
    */
   nullableGroup?: string;
+  /**
+   * Nested relational descriptor used by Drizzle `db.query.*.findMany({ with: ... })` / `findFirst()`.
+   * Hydrates positional `json_build_array` / `json_agg` payloads identically on SSR and live WS updates.
+   */
+  relation?: RelationDescriptor;
 }
 
 export interface RlsContext {
