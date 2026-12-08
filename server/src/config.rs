@@ -531,4 +531,95 @@ mod tests {
         assert_eq!(cfg.resolve_max_query_rows(Some(0)), 1);
         assert_eq!(cfg.resolve_max_query_rows(Some(9_999_999)), 100_000);
     }
+
+    #[test]
+    fn normalizes_sslrootcert_system_without_touching_custom_paths() {
+        use std::str::FromStr as _;
+
+        // PlanetScale / libpq 16+ style URL
+        let pscale = "postgresql://postgres.abc:pw@gcp-europe-west4-1.pg.psdb.cloud:5432/postgres?sslmode=verify-full&sslrootcert=system";
+        let normalized = normalize_pg_url(pscale);
+        assert_eq!(
+            normalized,
+            "postgresql://postgres.abc:pw@gcp-europe-west4-1.pg.psdb.cloud:5432/postgres?sslmode=verify-full"
+        );
+        // Must parse cleanly in sqlx without treating "system" as a file path
+        let opts = sqlx::postgres::PgConnectOptions::from_str(&normalized).unwrap();
+        assert!(matches!(
+            opts.get_ssl_mode(),
+            sqlx::postgres::PgSslMode::VerifyFull
+        ));
+
+        // Sole query param removed cleanly (no dangling '?')
+        assert_eq!(
+            normalize_pg_url("postgres://u:p@host:5432/db?sslrootcert=SYSTEM"),
+            "postgres://u:p@host:5432/db"
+        );
+
+        // Preserves fragment and other params
+        assert_eq!(
+            normalize_pg_url(
+                "postgres://u:p@host:5432/db?sslrootcert=system&sslmode=require&application_name=app#frag"
+            ),
+            "postgres://u:p@host:5432/db?sslmode=require&application_name=app#frag"
+        );
+
+        // Preserves explicit certificate file paths untouched
+        let custom = "postgres://u:p@host:5432/db?sslmode=verify-full&sslrootcert=/etc/ssl/custom-ca.pem";
+        assert_eq!(normalize_pg_url(custom), custom);
+
+        // Untouched when no query string
+        assert_eq!(
+            normalize_pg_url("postgres://localhost/dev"),
+            "postgres://localhost/dev"
+        );
+    }
+}
+
+/// Normalizes libpq 16+ Postgres URLs for `sqlx`:
+/// strips `sslrootcert=system` (case-insensitive) because `sqlx` 0.8 treats `sslrootcert`
+/// as a literal filesystem path, whereas PGLiven already bundles webpki root CAs for
+/// `sslmode=verify-ca` / `sslmode=verify-full`. Custom certificate paths (e.g.
+/// `sslrootcert=/path/to/ca.pem`) are preserved untouched.
+pub fn normalize_pg_url(raw: &str) -> String {
+    if !raw.contains("://") {
+        return raw.to_string();
+    }
+    let Some((base, rest)) = raw.split_once('?') else {
+        return raw.to_string();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            match pair.split_once('=') {
+                Some((k, v))
+                    if k.eq_ignore_ascii_case("sslrootcert")
+                        && v.eq_ignore_ascii_case("system") =>
+                {
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect();
+
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(base);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
 }

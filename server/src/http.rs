@@ -168,9 +168,27 @@ impl AppState {
         revocations: Arc<RevocationStore>,
         engine: Arc<LiveQueryEngine>,
     ) -> Arc<Self> {
+        Self::new_with_boot_id(
+            Uuid::new_v4().to_string(),
+            config,
+            codec,
+            inbox,
+            revocations,
+            engine,
+        )
+    }
+
+    pub fn new_with_boot_id(
+        boot_id: String,
+        config: Arc<Config>,
+        codec: Arc<TicketCodec>,
+        inbox: Arc<TriggerInbox>,
+        revocations: Arc<RevocationStore>,
+        engine: Arc<LiveQueryEngine>,
+    ) -> Arc<Self> {
         let (control_tx, _) = broadcast::channel(256);
         Arc::new(Self {
-            boot_id: Uuid::new_v4().to_string(),
+            boot_id,
             config,
             codec,
             inbox,
@@ -213,7 +231,73 @@ impl Drop for IpSocketGuard {
     }
 }
 
-pub fn public_router(state: Arc<AppState>, include_admin: bool) -> Router {
+enum BootStatus {
+    Connecting {
+        attempts: u64,
+        last_error: Option<String>,
+    },
+    Ready(Arc<AppState>),
+}
+
+/// Shared boot lifecycle state allowing the HTTP server to bind and serve `/health` (503)
+/// immediately while Postgres connects/initializes in the background with retry backoff.
+pub struct BootHandle {
+    boot_id: String,
+    config: Arc<Config>,
+    inner: std::sync::RwLock<BootStatus>,
+}
+
+impl BootHandle {
+    pub fn connecting(config: Arc<Config>) -> Arc<Self> {
+        Arc::new(Self {
+            boot_id: Uuid::new_v4().to_string(),
+            config,
+            inner: std::sync::RwLock::new(BootStatus::Connecting {
+                attempts: 0,
+                last_error: None,
+            }),
+        })
+    }
+
+    pub fn from_ready(state: Arc<AppState>) -> Arc<Self> {
+        Arc::new(Self {
+            boot_id: state.boot_id.clone(),
+            config: Arc::clone(&state.config),
+            inner: std::sync::RwLock::new(BootStatus::Ready(state)),
+        })
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    pub fn record_attempt_error(&self, attempts: u64, err: String) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let BootStatus::Connecting {
+            attempts: a,
+            last_error,
+        } = &mut *guard
+        {
+            *a = attempts;
+            *last_error = Some(err);
+        }
+    }
+
+    pub fn mark_ready(&self, state: Arc<AppState>) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *guard = BootStatus::Ready(state);
+    }
+
+    fn ready_state(&self) -> Option<Arc<AppState>> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            BootStatus::Ready(state) => Some(Arc::clone(state)),
+            BootStatus::Connecting { .. } => None,
+        }
+    }
+}
+
+pub fn boot_public_router(boot: Arc<BootHandle>, include_admin: bool) -> Router {
     let mut r = Router::new()
         .route("/health", get(health_handler))
         .route("/ws", get(ws_upgrade_handler));
@@ -222,15 +306,23 @@ pub fn public_router(state: Arc<AppState>, include_admin: bool) -> Router {
             .route("/poke", post(poke_handler))
             .route("/revoke", post(revoke_handler));
     }
-    r.layer(CorsLayer::permissive()).with_state(state)
+    r.layer(CorsLayer::permissive()).with_state(boot)
 }
 
-pub fn admin_router(state: Arc<AppState>) -> Router {
+pub fn boot_admin_router(boot: Arc<BootHandle>) -> Router {
     Router::new()
         .route("/poke", post(poke_handler))
         .route("/revoke", post(revoke_handler))
         .route("/health", get(health_handler))
-        .with_state(state)
+        .with_state(boot)
+}
+
+pub fn public_router(state: Arc<AppState>, include_admin: bool) -> Router {
+    boot_public_router(BootHandle::from_ready(state), include_admin)
+}
+
+pub fn admin_router(state: Arc<AppState>) -> Router {
+    boot_admin_router(BootHandle::from_ready(state))
 }
 
 /// Spawns the background ingest loop (coalesced `/poke` + polling floor strictly while
@@ -327,6 +419,7 @@ pub fn spawn_ingest_loop(state: Arc<AppState>) {
 #[derive(Serialize)]
 struct HealthBody {
     ok: bool,
+    status: &'static str,
     #[serde(rename = "bootId")]
     boot_id: String,
     #[serde(rename = "isLeader")]
@@ -337,26 +430,59 @@ struct HealthBody {
     active_subscriptions: usize,
     #[serde(rename = "activeQueries")]
     active_queries: usize,
+    #[serde(rename = "retryAttempt", skip_serializing_if = "Option::is_none")]
+    retry_attempt: Option<u64>,
+    #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> (StatusCode, Json<HealthBody>) {
-    let is_leader = state.inbox.is_leader();
-    let status = if is_leader {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    (
-        status,
-        Json(HealthBody {
-            ok: is_leader,
-            boot_id: state.boot_id.clone(),
-            is_leader,
-            active_sockets: state.active_sockets.load(Ordering::Acquire),
-            active_subscriptions: state.active_subscriptions.load(Ordering::Acquire),
-            active_queries: state.engine.active_query_count(),
-        }),
-    )
+async fn health_handler(State(boot): State<Arc<BootHandle>>) -> (StatusCode, Json<HealthBody>) {
+    let guard = boot.inner.read().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        BootStatus::Ready(state) => {
+            let is_leader = state.inbox.is_leader();
+            let status = if is_leader {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (
+                status,
+                Json(HealthBody {
+                    ok: is_leader,
+                    status: if is_leader { "ready" } else { "standby" },
+                    boot_id: state.boot_id.clone(),
+                    is_leader,
+                    active_sockets: state.active_sockets.load(Ordering::Acquire),
+                    active_subscriptions: state.active_subscriptions.load(Ordering::Acquire),
+                    active_queries: state.engine.active_query_count(),
+                    retry_attempt: None,
+                    last_error: None,
+                }),
+            )
+        }
+        BootStatus::Connecting {
+            attempts,
+            last_error,
+        } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthBody {
+                ok: false,
+                status: "connecting",
+                boot_id: boot.boot_id.clone(),
+                is_leader: false,
+                active_sockets: 0,
+                active_subscriptions: 0,
+                active_queries: 0,
+                retry_attempt: Some(*attempts),
+                last_error: if boot.config.dev_mode {
+                    last_error.clone()
+                } else {
+                    None
+                },
+            }),
+        ),
+    }
 }
 
 fn check_admin_header(headers: &HeaderMap, expected: &str) -> bool {
@@ -369,12 +495,15 @@ fn check_admin_header(headers: &HeaderMap, expected: &str) -> bool {
 }
 
 async fn poke_handler(
-    State(state): State<Arc<AppState>>,
+    State(boot): State<Arc<BootHandle>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !check_admin_header(&headers, &state.config.admin_secret) {
+    if !check_admin_header(&headers, &boot.config.admin_secret) {
         return StatusCode::UNAUTHORIZED;
     }
+    let Some(state) = boot.ready_state() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
     state.inbox.poke();
     StatusCode::ACCEPTED
 }
@@ -391,13 +520,20 @@ fn default_revoke_ttl() -> i64 {
 }
 
 async fn revoke_handler(
-    State(state): State<Arc<AppState>>,
+    State(boot): State<Arc<BootHandle>>,
     headers: HeaderMap,
     Json(body): Json<RevokeRequest>,
 ) -> impl IntoResponse {
-    if !check_admin_header(&headers, &state.config.admin_secret) {
+    if !check_admin_header(&headers, &boot.config.admin_secret) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let Some(state) = boot.ready_state() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server is connecting to Postgres; retry shortly",
+        )
+            .into_response();
+    };
     if body.tags.is_empty() {
         return (StatusCode::BAD_REQUEST, "tags must be non-empty").into_response();
     }
@@ -419,8 +555,15 @@ async fn revoke_handler(
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
-    State(state): State<Arc<AppState>>,
+    State(boot): State<Arc<BootHandle>>,
 ) -> impl IntoResponse {
+    let Some(state) = boot.ready_state() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server is connecting to Postgres; retry shortly",
+        )
+            .into_response();
+    };
     if !state.inbox.is_leader() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1000,4 +1143,65 @@ fn send_json(tx: &mpsc::Sender<Message>, msg: &ServerMsg) -> bool {
         return false;
     };
     tx.try_send(Message::Text(txt.into())).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(dev_mode: bool) -> Arc<Config> {
+        let mut env = HashMap::from([
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("PGLIVEN_SECRET", "prod-master-secret-at-least-32-bytes-long!"),
+        ]);
+        if dev_mode {
+            env.insert("PGLIVEN_DEV", "1");
+        }
+        Arc::new(Config::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap())
+    }
+
+    #[tokio::test]
+    async fn connecting_health_returns_503_and_hides_error_in_prod() {
+        let prod_boot = BootHandle::connecting(test_config(false));
+        prod_boot.record_attempt_error(2, "branch foo does not exist".into());
+        let (status, Json(body)) = health_handler(State(prod_boot)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["status"], "connecting");
+        assert_eq!(json["retryAttempt"], 2);
+        assert!(json.get("lastError").is_none());
+
+        let dev_boot = BootHandle::connecting(test_config(true));
+        dev_boot.record_attempt_error(1, "connection refused".into());
+        let (status, Json(body)) = health_handler(State(dev_boot)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["lastError"], "connection refused");
+    }
+
+    #[tokio::test]
+    async fn connecting_poke_checks_auth_before_returning_503() {
+        let cfg = test_config(false);
+        let secret = cfg.admin_secret.clone();
+        let boot = BootHandle::connecting(cfg);
+
+        // Missing/wrong auth still returns 401 while connecting
+        let unauth = poke_handler(State(Arc::clone(&boot)), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid admin auth returns 503 while connecting
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HeaderName::from_bytes(
+                format!("x-{}-secret", brand::APP_NAME).as_bytes(),
+            )
+            .unwrap(),
+            secret.parse().unwrap(),
+        );
+        let authed = poke_handler(State(boot), headers).await.into_response();
+        assert_eq!(authed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

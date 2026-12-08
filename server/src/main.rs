@@ -4,15 +4,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use pgliven::{
     brand, catalog,
-    config::{Config, DbCommandConfig, InstallMode, TicketKeysConfig},
+    config::{Config, DbCommandConfig, InstallMode, TicketKeysConfig, normalize_pg_url},
     engine::LiveQueryEngine,
-    http::{self, AppState, NoDelayListener, PeerAddr},
+    http::{self, AppState, BootHandle, NoDelayListener, PeerAddr},
     ingest::{RevocationStore, TriggerInbox},
     setup, sql_parse,
     ticket::TicketCodec,
@@ -322,68 +323,32 @@ fn run_keygen(prod: bool) {
 
 /// Connects a PgBouncer transaction-mode safe pool (`statement_cache_capacity(0)` disables
 /// named prepared statements like `sqlx_s_1` across Neon `-pooler`, Supavisor, and PgBouncer).
+///
+/// Probes a single `PgConnection` first so connection/auth/branch errors surface immediately
+/// (~50ms) instead of being swallowed by `PgPool`'s internal retry loop until `acquire_timeout`.
 async fn connect_pg_pool(url: &str, max_connections: u32) -> Result<sqlx::PgPool, sqlx::Error> {
-    let opts = PgConnectOptions::from_str(url)?.statement_cache_capacity(0);
-    PgPoolOptions::new()
+    use sqlx::Connection as _;
+
+    let normalized = normalize_pg_url(url);
+    let opts = PgConnectOptions::from_str(&normalized)?.statement_cache_capacity(0);
+    let probe = tokio::time::timeout(
+        Duration::from_secs(10),
+        sqlx::PgConnection::connect_with(&opts),
+    )
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)??;
+    let _ = probe.close().await;
+
+    Ok(PgPoolOptions::new()
         .max_connections(max_connections)
-        .connect_with(opts)
-        .await
+        .acquire_timeout(Duration::from_secs(15))
+        .connect_lazy_with(opts))
 }
 
-async fn run_serve(
-    dev_shortcut: bool,
-    port_override: Option<u16>,
-    host_override: Option<String>,
-    env_file: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, loaded_files) = match load_serve_config(
-        dev_shortcut,
-        port_override,
-        host_override.as_deref(),
-        env_file.as_deref(),
-    ) {
-        Ok(ok) => ok,
-        Err(e) => {
-            if e.to_string().contains("PGLIVEN_SECRET") {
-                let sample = generate_secret_32();
-                return Err(format!(
-                    "{e}\n\nSet one shared secret on both PGLiven and your app, e.g.:\n  PGLIVEN_SECRET={sample}\n(or run `pgliven keygen`)"
-                )
-                .into());
-            }
-            return Err(e);
-        }
-    };
-    let config = Arc::new(config);
-
-    if !loaded_files.is_empty() {
-        info!(files = ?loaded_files, "loaded environment files");
-    }
-    if !dev_shortcut && config.dev_mode {
-        warn!("PGLIVEN_DEV=1 is active under `pgliven serve`; use `pgliven dev` locally and unset PGLIVEN_DEV in production");
-    }
-
-    // Bind TCP listeners BEFORE running DDL or claiming leadership so a second accidental
-    // instance fails immediately on "Address already in use" without deposing the live leader!
-    let pub_ip: IpAddr = config
-        .bind_addr
-        .parse()
-        .map_err(|e| format!("invalid PGLIVEN_BIND '{}': {e}", config.bind_addr))?;
-    let pub_addr = SocketAddr::new(pub_ip, config.port);
-    let pub_listener = NoDelayListener(tokio::net::TcpListener::bind(pub_addr).await?);
-
-    let admin_listener = if let Some(admin_port) = config.admin_port {
-        let admin_ip: IpAddr = config
-            .admin_bind
-            .parse()
-            .map_err(|e| format!("invalid PGLIVEN_ADMIN_BIND '{}': {e}", config.admin_bind))?;
-        let admin_addr = SocketAddr::new(admin_ip, admin_port);
-        let listener = NoDelayListener(tokio::net::TcpListener::bind(admin_addr).await?);
-        Some((admin_addr, listener))
-    } else {
-        None
-    };
-
+async fn bootstrap_postgres(
+    config: Arc<Config>,
+    boot_id: String,
+) -> Result<Arc<AppState>, Box<dyn std::error::Error + Send + Sync>> {
     info!(database = %redact_db_url(&config.database_url), "connecting to Postgres");
     let pool = connect_pg_pool(
         &config.database_url,
@@ -437,7 +402,7 @@ async fn run_serve(
         preloaded = tables;
     }
 
-    // Fail-closed: refuse to boot if durable revocations cannot be loaded from Postgres!
+    // Fail-closed: refuse to serve if durable revocations cannot be loaded from Postgres!
     // Retain revocations at least `max_session_age_secs` so continuous renewal can never outlive revocation.
     let rev_retention_secs = config.max_session_age_secs.max(config.max_ticket_ttl_secs);
     let revocations = Arc::new(RevocationStore::with_min_ttl(
@@ -467,18 +432,140 @@ async fn run_serve(
             .with_max_ttl(config.max_ticket_ttl_secs)
             .with_max_session_age(config.max_session_age_secs),
     );
-    let state = AppState::new(
-        Arc::clone(&config),
+    Ok(AppState::new_with_boot_id(
+        boot_id,
+        config,
         codec,
-        Arc::clone(&inbox),
+        inbox,
         revocations,
         engine,
-    );
+    ))
+}
 
-    http::spawn_ingest_loop(Arc::clone(&state));
+async fn run_serve(
+    dev_shortcut: bool,
+    port_override: Option<u16>,
+    host_override: Option<String>,
+    env_file: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (config, loaded_files) = match load_serve_config(
+        dev_shortcut,
+        port_override,
+        host_override.as_deref(),
+        env_file.as_deref(),
+    ) {
+        Ok(ok) => ok,
+        Err(e) => {
+            if e.to_string().contains("PGLIVEN_SECRET") {
+                let sample = generate_secret_32();
+                return Err(format!(
+                    "{e}\n\nSet one shared secret on both PGLiven and your app, e.g.:\n  PGLIVEN_SECRET={sample}\n(or run `pgliven keygen`)"
+                )
+                .into());
+            }
+            return Err(e);
+        }
+    };
+    let config = Arc::new(config);
+
+    if !loaded_files.is_empty() {
+        info!(files = ?loaded_files, "loaded environment files");
+    }
+    if !dev_shortcut && config.dev_mode {
+        warn!("PGLIVEN_DEV=1 is active under `pgliven serve`; use `pgliven dev` locally and unset PGLIVEN_DEV in production");
+    }
+
+    // Validate Postgres URL syntax upfront so malformed URLs fail immediately with a clear error.
+    let normalized_db = normalize_pg_url(&config.database_url);
+    PgConnectOptions::from_str(&normalized_db)
+        .map_err(|e| format!("invalid DATABASE_URL: {e}"))?;
+    if let Some(admin_url) = &config.admin_database_url {
+        let normalized_admin = normalize_pg_url(admin_url);
+        PgConnectOptions::from_str(&normalized_admin)
+            .map_err(|e| format!("invalid PGLIVEN_ADMIN_DATABASE_URL: {e}"))?;
+    }
+
+    // Bind TCP listeners BEFORE running DDL or claiming leadership so a second accidental
+    // instance fails immediately on "Address already in use" without deposing the live leader!
+    let pub_ip: IpAddr = config
+        .bind_addr
+        .parse()
+        .map_err(|e| format!("invalid PGLIVEN_BIND '{}': {e}", config.bind_addr))?;
+    let pub_addr = SocketAddr::new(pub_ip, config.port);
+    let pub_listener = NoDelayListener(tokio::net::TcpListener::bind(pub_addr).await?);
+
+    let admin_listener = if let Some(admin_port) = config.admin_port {
+        let admin_ip: IpAddr = config
+            .admin_bind
+            .parse()
+            .map_err(|e| format!("invalid PGLIVEN_ADMIN_BIND '{}': {e}", config.admin_bind))?;
+        let admin_addr = SocketAddr::new(admin_ip, admin_port);
+        let listener = NoDelayListener(tokio::net::TcpListener::bind(admin_addr).await?);
+        Some((admin_addr, listener))
+    } else {
+        None
+    };
+
+    // Start the HTTP server immediately in `connecting` state (returning 503 on `/health` and `/ws`)
+    // and retry Postgres startup with backoff so container orchestrators (Dokploy/Swarm/Docker)
+    // keep logs attached instead of 50ms crash-looping/rolling back on transient DB or setup errors.
+    let boot = BootHandle::connecting(Arc::clone(&config));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let boot_task_handle = Arc::clone(&boot);
+    let boot_config = Arc::clone(&config);
+    let mut boot_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let redacted = redact_db_url(&boot_config.database_url);
+        let mut attempt: u64 = 0;
+        loop {
+            let res = tokio::select! {
+                biased;
+                _ = boot_shutdown.wait_for(|v| *v) => return,
+                res = bootstrap_postgres(
+                    Arc::clone(&boot_config),
+                    boot_task_handle.boot_id().to_string(),
+                ) => res,
+            };
+            match res {
+                Ok(state) => {
+                    http::spawn_ingest_loop(Arc::clone(&state));
+                    boot_task_handle.mark_ready(state);
+                    info!(
+                        %pub_addr,
+                        dev_mode = boot_config.dev_mode,
+                        install_mode = ?boot_config.install_mode,
+                        "ready and serving live queries"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    attempt += 1;
+                    let backoff_secs = (1u64 << (attempt - 1).min(4)).min(10);
+                    error!(
+                        attempt,
+                        retry_in_secs = backoff_secs,
+                        database = %redacted,
+                        error = %e,
+                        "Postgres startup failed; retrying"
+                    );
+                    boot_task_handle.record_attempt_error(attempt, e.to_string());
+                    tokio::select! {
+                        biased;
+                        _ = boot_shutdown.wait_for(|v| *v) => return,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                }
+            }
+        }
+    });
 
     let separate_admin = admin_listener.is_some();
-    let pub_router = http::public_router(Arc::clone(&state), !separate_admin);
+    let pub_router = http::boot_public_router(Arc::clone(&boot), !separate_admin);
     info!(
         %pub_addr,
         dev_mode = config.dev_mode,
@@ -487,18 +574,26 @@ async fn run_serve(
     );
 
     if let Some((admin_addr, listener)) = admin_listener {
-        let admin_app = http::admin_router(Arc::clone(&state));
+        let admin_app = http::boot_admin_router(Arc::clone(&boot));
+        let mut admin_shutdown = shutdown_rx.clone();
         info!(%admin_addr, "listening for internal admin (/poke, /revoke)");
         tokio::spawn(async move {
-            let _ = axum::serve(listener, admin_app).await;
+            let _ = axum::serve(listener, admin_app)
+                .with_graceful_shutdown(async move {
+                    let _ = admin_shutdown.wait_for(|v| *v).await;
+                })
+                .await;
         });
     }
 
+    let mut pub_shutdown = shutdown_rx;
     axum::serve(
         pub_listener,
         pub_router.into_make_service_with_connect_info::<PeerAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        let _ = pub_shutdown.wait_for(|v| *v).await;
+    })
     .await?;
 
     Ok(())
