@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -189,18 +190,59 @@ test("wrapDrizzleDb pokes on write & commit, never on rollback", async () => {
   assert.equal(pokes, 2, "must not poke on rolled-back transaction");
 });
 
-async function waitForHealth(baseUrl, timeoutMs = 8000) {
+function getFreePort() {
+  return new Promise((resolvePort, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function stopServer(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  proc.kill("SIGTERM");
+  await new Promise((resolveExit) => {
+    const timer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+      }
+      resolveExit();
+    }, 2000);
+    proc.once("exit", () => {
+      clearTimeout(timer);
+      resolveExit();
+    });
+  });
+}
+
+async function waitForHealth(baseUrl, { serverProc, getStderr, timeoutMs = 10000 } = {}) {
   const deadline = Date.now() + timeoutMs;
+  let lastStatus = "no response";
   while (Date.now() < deadline) {
+    if (serverProc && (serverProc.exitCode !== null || serverProc.signalCode !== null)) {
+      const stderr = getStderr?.() ?? "";
+      throw new Error(
+        `PGLiven server exited early (code=${serverProc.exitCode} signal=${serverProc.signalCode}) at ${baseUrl}\n${stderr}`,
+      );
+    }
     try {
       const res = await fetch(`${baseUrl}/health`);
       if (res.ok) return;
-    } catch {
-      // retry
+      lastStatus = `HTTP ${res.status}: ${await res.text()}`;
+    } catch (err) {
+      lastStatus = err instanceof Error ? err.message : String(err);
     }
     await new Promise((r) => setTimeout(r, 80));
   }
-  throw new Error(`PGLiven server did not become healthy at ${baseUrl}`);
+  const stderr = getStderr?.() ?? "";
+  throw new Error(
+    `PGLiven server did not become healthy at ${baseUrl} (last=${lastStatus})\n${stderr}`,
+  );
 }
 
 function waitForCondition(pred, timeoutMs = 4000, label = "condition") {
@@ -220,7 +262,7 @@ function waitForCondition(pred, timeoutMs = 4000, label = "condition") {
 
 test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live Rust server & Postgres 18", async () => {
   const pool = new pg.Pool({ connectionString: DB_URL });
-  const port = 4450 + Math.floor(Math.random() * 400);
+  const port = await getFreePort();
   const serverUrl = `http://127.0.0.1:${port}`;
   let serverProc = null;
   let wsClient = null;
@@ -279,7 +321,7 @@ test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live 
       stderrBuf += d.toString();
     });
 
-    await waitForHealth(serverUrl);
+    await waitForHealth(serverUrl, { serverProc, getStderr: () => stderrBuf });
 
     // 3. Run SSR Drizzle query via `@pgliven/drizzle`
     const rawDb = drizzle(pool);
@@ -467,8 +509,7 @@ test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live 
     );
 
     // Kill server, revert DB row back to original SSR value 'Beta task', and restart server on same port!
-    serverProc.kill("SIGTERM");
-    await new Promise((r) => serverProc.once("exit", r));
+    await stopServer(serverProc);
     await pool.query("UPDATE sdk_e2e_tasks SET title = 'Beta task' WHERE id = 2");
 
     serverProc = spawn(pglivenBin, ["serve"], {
@@ -485,7 +526,11 @@ test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live 
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    await waitForHealth(serverUrl);
+    let restartStderr = "";
+    serverProc.stderr.on("data", (d) => {
+      restartStderr += d.toString();
+    });
+    await waitForHealth(serverUrl, { serverProc, getStderr: () => restartStderr });
     await waitForCondition(
       () => restartSub.getData()[0]?.title === "Beta task",
       5000,
@@ -525,9 +570,7 @@ test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live 
     await pool.query("DROP TABLE IF EXISTS sdk_e2e_params CASCADE");
   } finally {
     wsClient?.close();
-    if (serverProc && !serverProc.killed) {
-      serverProc.kill("SIGTERM");
-    }
+    await stopServer(serverProc);
     await pool
       .query("DROP TABLE IF EXISTS sdk_e2e_tasks, sdk_e2e_orgs CASCADE")
       .catch(() => {});
@@ -537,7 +580,7 @@ test("end-to-end: @pgliven/drizzle + @pgliven/pg + @pgliven/client against live 
 
 test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_SECRET + auto triggers", async () => {
   const pgSql = postgres(DB_URL, { max: 4 });
-  const port = 4900 + Math.floor(Math.random() * 400);
+  const port = await getFreePort();
   const serverUrl = `http://127.0.0.1:${port}`;
   const masterSecret = "e2e-single-master-secret-at-least-32-bytes!!";
   let serverProc = null;
@@ -581,7 +624,11 @@ test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_S
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    await waitForHealth(serverUrl);
+    let stderrBuf = "";
+    serverProc.stderr.on("data", (d) => {
+      stderrBuf += d.toString();
+    });
+    await waitForHealth(serverUrl, { serverProc, getStderr: () => stderrBuf });
 
     const schema = { sdkOrgs, sdkTasks, sdkOrgsRelations, sdkTasksRelations };
     const rawPgJsDb = drizzlePostgresJs(pgSql, { schema });
@@ -687,9 +734,7 @@ test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_S
     firstSub.unsubscribe();
   } finally {
     wsClient?.close();
-    if (serverProc && !serverProc.killed) {
-      serverProc.kill("SIGTERM");
-    }
+    await stopServer(serverProc);
     await pgSql
       .unsafe("DROP TABLE IF EXISTS sdk_e2e_tasks, sdk_e2e_orgs CASCADE")
       .catch(() => {});
