@@ -82,39 +82,22 @@ jobs:
           pnpm typecheck
           pnpm test
 
-  binaries:
-    name: Build Binary (${{ matrix.target }})
+  linux-binaries:
+    name: Build Linux Binary (${{ matrix.target }})
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            bin: pgliven
             cross_linux_arm64: false
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
-            bin: pgliven
             cross_linux_arm64: true
-          - target: x86_64-apple-darwin
-            os: macos-15
-            bin: pgliven
-            cross_linux_arm64: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            bin: pgliven
-            cross_linux_arm64: false
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            bin: pgliven.exe
-            cross_linux_arm64: false
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config
@@ -131,8 +114,7 @@ jobs:
           workspaces: server
           key: ${{ matrix.target }}
 
-      - name: Build release binary (Unix)
-        if: runner.os != 'Windows'
+      - name: Build release binary (Linux)
         shell: bash
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
@@ -144,17 +126,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           ARCHIVE="pgliven-v${VERSION}-${{ matrix.target }}.tar.gz"
           mkdir -p dist-release
-          tar -C "server/target/${{ matrix.target }}/release" -czf "dist-release/${ARCHIVE}" "${{ matrix.bin }}"
-
-      - name: Build release binary (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cargo build --manifest-path server/Cargo.toml --release --locked --target ${{ matrix.target }} --bin pgliven
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
-          $archive = "pgliven-v$version-${{ matrix.target }}.tar.gz"
-          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -C "server\target\${{ matrix.target }}\release" -czf "dist-release\$archive" "${{ matrix.bin }}"
+          tar -C "server/target/${{ matrix.target }}/release" -czf "dist-release/${ARCHIVE}" "pgliven"
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
@@ -163,10 +135,75 @@ jobs:
           path: dist-release/*.tar.gz
           retention-days: 1
 
+  macos-binaries:
+    name: Build macOS Binaries (arm64 + x86_64)
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: macos-universal-targets
+
+      - name: Build release binaries (macOS arm64 + x86_64)
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist-release
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --manifest-path server/Cargo.toml --release --locked --target "${TARGET}" --bin pgliven
+            tar -C "server/target/${TARGET}/release" -czf "dist-release/pgliven-v${VERSION}-${TARGET}.tar.gz" "pgliven"
+          done
+
+      - name: Upload archive artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-macos
+          path: dist-release/*.tar.gz
+          retention-days: 1
+
+  windows-binary:
+    name: Build Windows Binary (x86_64-pc-windows-msvc)
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: x86_64-pc-windows-msvc
+
+      - name: Build release binary (Windows)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path server/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --bin pgliven
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $archive = "pgliven-v$version-x86_64-pc-windows-msvc.tar.gz"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -C "server\target\x86_64-pc-windows-msvc\release" -czf "dist-release\$archive" "pgliven.exe"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-x86_64-pc-windows-msvc
+          path: dist-release/*.tar.gz
+          retention-days: 1
+
   docker:
     name: Docker Image (GHCR)
-    needs: [test, binaries]
-    if: ${{ always() && ((github.event_name == 'push' && needs.test.result == 'success' && needs.binaries.result == 'success') || github.event_name == 'workflow_dispatch') }}
+    needs: [test, linux-binaries]
+    if: ${{ always() && ((github.event_name == 'push' && needs.test.result == 'success' && needs.linux-binaries.result == 'success') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -252,7 +289,7 @@ jobs:
   github-release:
     name: GitHub Release & Checksums
     if: github.event_name == 'push'
-    needs: [test, binaries]
+    needs: [test, linux-binaries, macos-binaries, windows-binary]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
