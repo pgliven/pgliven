@@ -1,6 +1,6 @@
 {
   "name": "@pgliven/drizzle",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "license": "MIT",
   "description": "Drizzle ORM adapter for PGLiven live SQL queries",
   "sideEffects": false,
