@@ -9,6 +9,14 @@ import {
   type ServerMessage,
   type WireLiveQueryEnvelope,
 } from "@pgliven/core";
+import {
+  detectBrowserTabBridge,
+  makeRemoteSubId,
+  parseRemoteSubId,
+  type BroadcastChannelLike,
+  type LockManagerLike,
+  type TabBridgePacket,
+} from "./tab-bridge.js";
 
 export type {
   AnyLiveQueryEnvelope,
@@ -17,6 +25,7 @@ export type {
   PatchOp,
   WireLiveQueryEnvelope,
 } from "@pgliven/core";
+export type { BroadcastChannelLike, LockManagerLike } from "./tab-bridge.js";
 
 export type RenewTokenResult = string | { liveToken: string; expiresAt?: number };
 export type RenewTokenFn = (oldToken: string) => Promise<RenewTokenResult>;
@@ -53,8 +62,19 @@ export interface PGLivenClientOptions {
   visibilityPauseMs?: number;
   /** Delay before closing an idle socket with 0 subs (default 150ms — avoids React StrictMode churn). */
   closeLingerMs?: number;
+  /**
+   * Share a single WebSocket connection across same-origin browser tabs via
+   * `BroadcastChannel` + Web Locks (`navigator.locks`) leader election.
+   * Defaults to `true` in browsers when supported (disabled automatically when a custom
+   * `WebSocket` constructor is provided unless explicitly set to `true`).
+   */
+  sharedTab?: boolean;
   /** Optional WebSocket constructor override (defaults to `globalThis.WebSocket`). */
   WebSocket?: typeof globalThis.WebSocket;
+  /** Optional `BroadcastChannel` override (mainly for testing multi-tab sharing). */
+  BroadcastChannel?: new (name: string) => BroadcastChannelLike;
+  /** Optional Web Locks override (mainly for testing multi-tab sharing). */
+  locks?: LockManagerLike;
 }
 
 export interface SubscribeOptions {
@@ -157,6 +177,22 @@ function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
  * - Adaptive proactive renewal at ~70% of ticket TTL + expired-ticket recovery.
  * - Automatic Page Visibility idle pause/resume in browsers.
  */
+interface RemoteSub {
+  wireSubId: string;
+  tabId: string;
+  localSubId: string;
+  token: string;
+  version: number | undefined;
+  hasAppliedLiveState: boolean;
+  forceFresh: boolean;
+}
+
+type TabRole = "direct" | "leader" | "follower";
+
+function randomTabId(): string {
+  return `t${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export class PGLivenClient {
   readonly wsUrl: string;
   private readonly wsCtor: typeof globalThis.WebSocket;
@@ -178,6 +214,18 @@ export class PGLivenClient {
   private closedPermanently = false;
   private visibilityHandler: (() => void) | null = null;
 
+  // Multi-tab WebSocket sharing (BroadcastChannel + Web Locks leader election)
+  private readonly tabId = randomTabId();
+  private tabRole: TabRole = "direct";
+  private knownLeaderId: string | null = null;
+  private tabChannel: BroadcastChannelLike | null = null;
+  private tabMessageHandler: ((ev: { data: unknown }) => void) | null = null;
+  private pageHideHandler: (() => void) | null = null;
+  private releaseTabLock: (() => void) | null = null;
+  private remoteSubs = new Map<string, RemoteSub>();
+  private followerLastSeen = new Map<string, number>();
+  private followerPingTimer: ReturnType<typeof setInterval> | null = null;
+
   constructor(options: PGLivenClientOptions) {
     this.wsUrl = normalizeWsUrl(options.url);
     this.wsCtor = options.WebSocket ?? globalThis.WebSocket;
@@ -190,7 +238,20 @@ export class PGLivenClient {
     this.visibilityPauseMs = options.visibilityPauseMs ?? 60_000;
     this.closeLingerMs = options.closeLingerMs ?? 150;
 
+    const wantSharedTab = options.sharedTab ?? !options.WebSocket;
+    if (wantSharedTab) {
+      const bridge = detectBrowserTabBridge(options.BroadcastChannel, options.locks);
+      if (bridge) {
+        this.initTabBridge(bridge.ChannelCtor, bridge.locks);
+      }
+    }
+
     this.attachVisibilityListener();
+  }
+
+  /** Current multi-tab coordination role (`"leader"`, `"follower"`, or `"direct"`). */
+  getTabRole(): TabRole {
+    return this.tabRole;
   }
 
   /** Allows updating default renewal strategy on a shared client cleanly. */
@@ -235,9 +296,11 @@ export class PGLivenClient {
     this.scheduleRenewal(sub as InternalSub<unknown>);
 
     if (!this.pausedForVisibility) {
-      // Only send subscribe immediately if `hello` was already received on this open socket;
-      // otherwise `hello` handler will send it once (prevents duplicate subscribe between open & hello!).
-      if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
+      if (this.tabRole === "follower") {
+        this.sendSubscribe(sub as InternalSub<unknown>);
+      } else if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
+        // Only send subscribe immediately if `hello` was already received on this open socket;
+        // otherwise `hello` handler will send it once (prevents duplicate subscribe between open & hello!).
         this.sendSubscribe(sub as InternalSub<unknown>);
       } else {
         this.ensureConnected();
@@ -276,11 +339,13 @@ export class PGLivenClient {
       sharedClients.delete(this.wsUrl);
     }
     this.detachVisibilityListener();
+    this.teardownTabBridge();
     this.clearTimers();
     for (const sub of this.subs.values()) {
       if (sub.renewTimer) clearTimeout(sub.renewTimer);
     }
     this.subs.clear();
+    this.remoteSubs.clear();
     if (this.ws) {
       try {
         this.ws.close(1000, "client closed");
@@ -290,6 +355,11 @@ export class PGLivenClient {
       this.ws = null;
       this.receivedHello = false;
     }
+  }
+
+  private totalActiveSubs(): number {
+    const localActive = this.pausedForVisibility ? 0 : this.subs.size;
+    return localActive + this.remoteSubs.size;
   }
 
   private unsubscribeById(subId: string): void {
@@ -303,7 +373,8 @@ export class PGLivenClient {
   }
 
   private maybeScheduleIdleClose(): void {
-    if (this.subs.size > 0 || !this.ws) return;
+    if (this.tabRole === "follower") return;
+    if (this.totalActiveSubs() > 0 || !this.ws) return;
     this.clearReconnectTimer();
     if (this.closeLingerMs <= 0) {
       this.closeSocketIfEmpty();
@@ -318,7 +389,7 @@ export class PGLivenClient {
   }
 
   private closeSocketIfEmpty(): void {
-    if (this.subs.size === 0 && this.ws) {
+    if (this.totalActiveSubs() === 0 && this.ws) {
       try {
         this.ws.close(1000, "no active subscriptions");
       } catch {
@@ -330,7 +401,7 @@ export class PGLivenClient {
   }
 
   private ensureConnected(): void {
-    if (this.closedPermanently || this.pausedForVisibility || this.subs.size === 0) {
+    if (this.closedPermanently || this.tabRole === "follower" || this.totalActiveSubs() === 0) {
       return;
     }
     if (
@@ -361,14 +432,19 @@ export class PGLivenClient {
       this.ws = null;
       this.receivedHello = false;
 
-      if (this.closedPermanently || this.pausedForVisibility || this.subs.size === 0) {
+      if (this.closedPermanently || this.totalActiveSubs() === 0) {
         return;
       }
 
-      for (const sub of this.subs.values()) {
-        if (sub.status !== "revoked") {
-          this.setStatus(sub, "reconnecting");
+      if (!this.pausedForVisibility) {
+        for (const sub of this.subs.values()) {
+          if (sub.status !== "revoked") {
+            this.setStatus(sub, "reconnecting");
+          }
         }
+      }
+      if (this.tabRole === "leader") {
+        this.postTabPacket({ type: "leader_ws_close", leaderId: this.tabId });
       }
 
       // 1012 = rolling deploy leader handoff -> reconnect immediately!
@@ -386,17 +462,43 @@ export class PGLivenClient {
       this.receivedHello = true;
       const serverChanged = this.bootId !== null && this.bootId !== msg.bootId;
       this.bootId = msg.bootId;
-      for (const sub of this.subs.values()) {
-        if (serverChanged) {
-          sub.version = undefined;
-          // Force a full fresh snapshot if we ever moved past SSR -> prevents A -> B -> A stale data!
-          if (sub.hasAppliedLiveState) {
-            sub.forceFresh = true;
+      if (!this.pausedForVisibility) {
+        for (const sub of this.subs.values()) {
+          if (serverChanged) {
+            sub.version = undefined;
+            // Force a full fresh snapshot if we ever moved past SSR -> prevents A -> B -> A stale data!
+            if (sub.hasAppliedLiveState) {
+              sub.forceFresh = true;
+            }
           }
+          this.sendSubscribe(sub);
         }
-        this.sendSubscribe(sub);
+      }
+      if (this.tabRole === "leader") {
+        for (const remote of this.remoteSubs.values()) {
+          if (serverChanged) {
+            remote.version = undefined;
+            if (remote.hasAppliedLiveState) {
+              remote.forceFresh = true;
+            }
+          }
+          this.sendRemoteSubscribe(remote);
+        }
+        this.postTabPacket({
+          type: "leader_hello",
+          leaderId: this.tabId,
+          bootId: this.bootId,
+        });
       }
       return;
+    }
+
+    if (this.tabRole === "leader" && msg.subId) {
+      const parsed = parseRemoteSubId(msg.subId);
+      if (parsed) {
+        this.forwardServerMsgToFollower(msg.subId, parsed.tabId, parsed.localSubId, msg);
+        return;
+      }
     }
 
     const sub = msg.subId ? this.subs.get(msg.subId) : undefined;
@@ -485,8 +587,286 @@ export class PGLivenClient {
   }
 
   private send(msg: ClientMessage): void {
+    if (this.tabRole === "follower") {
+      this.postTabPacket({ type: "client_msg", tabId: this.tabId, msg });
+      return;
+    }
+    this.sendRawWs(msg);
+  }
+
+  private sendRawWs(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === this.wsCtor.OPEN) {
       this.ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private sendRemoteSubscribe(remote: RemoteSub): void {
+    const mustForceFresh =
+      remote.forceFresh || (remote.hasAppliedLiveState && remote.version === undefined);
+    this.sendRawWs({
+      type: "subscribe",
+      subId: remote.wireSubId,
+      token: remote.token,
+      ...(remote.version !== undefined ? { version: remote.version } : {}),
+      ...(mustForceFresh ? { fresh: true } : {}),
+    });
+  }
+
+  private initTabBridge(
+    ChannelCtor: new (name: string) => BroadcastChannelLike,
+    locks: LockManagerLike,
+  ): void {
+    this.tabRole = "follower";
+    const channelName = `pgliven:v1:${this.wsUrl}`;
+    const channel = new ChannelCtor(channelName);
+    this.tabChannel = channel;
+
+    this.tabMessageHandler = (ev: { data: unknown }) => {
+      this.handleTabPacket(ev.data as TabBridgePacket);
+    };
+    channel.addEventListener("message", this.tabMessageHandler);
+
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      this.pageHideHandler = () => {
+        if (this.tabRole === "follower") {
+          this.postTabPacket({ type: "follower_bye", tabId: this.tabId });
+        }
+      };
+      window.addEventListener("pagehide", this.pageHideHandler);
+    }
+
+    this.postTabPacket({ type: "follower_hello", tabId: this.tabId });
+
+    void locks.request(channelName, () => {
+      if (this.closedPermanently) return;
+      return new Promise<void>((resolve) => {
+        this.releaseTabLock = resolve;
+        this.promoteToLeader();
+      });
+    });
+  }
+
+  private promoteToLeader(): void {
+    if (this.closedPermanently) return;
+    this.tabRole = "leader";
+    this.startFollowerHeartbeat();
+    this.postTabPacket({
+      type: "leader_hello",
+      leaderId: this.tabId,
+      bootId: this.bootId,
+    });
+    if (this.totalActiveSubs() > 0) {
+      this.ensureConnected();
+    }
+  }
+
+  private teardownTabBridge(): void {
+    if (this.followerPingTimer) {
+      clearInterval(this.followerPingTimer);
+      this.followerPingTimer = null;
+    }
+    if (this.tabRole === "follower") {
+      this.postTabPacket({ type: "follower_bye", tabId: this.tabId });
+    }
+    if (this.pageHideHandler && typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.pageHideHandler);
+      this.pageHideHandler = null;
+    }
+    if (this.tabChannel) {
+      if (this.tabMessageHandler) {
+        this.tabChannel.removeEventListener("message", this.tabMessageHandler);
+        this.tabMessageHandler = null;
+      }
+      try {
+        this.tabChannel.close();
+      } catch {
+        // ignore
+      }
+      this.tabChannel = null;
+    }
+    if (this.releaseTabLock) {
+      const release = this.releaseTabLock;
+      this.releaseTabLock = null;
+      release();
+    }
+    this.followerLastSeen.clear();
+  }
+
+  private postTabPacket(packet: TabBridgePacket): void {
+    try {
+      this.tabChannel?.postMessage(packet);
+    } catch {
+      // ignore closed channel
+    }
+  }
+
+  private startFollowerHeartbeat(): void {
+    if (this.followerPingTimer) return;
+    this.followerPingTimer = setInterval(() => {
+      if (this.tabRole !== "leader" || this.remoteSubs.size === 0) return;
+      const now = Date.now();
+      for (const [tabId, lastSeen] of this.followerLastSeen.entries()) {
+        if (now - lastSeen > 65_000) {
+          this.removeFollowerSubs(tabId);
+        }
+      }
+      if (this.remoteSubs.size > 0) {
+        this.postTabPacket({ type: "ping", leaderId: this.tabId });
+      }
+    }, 30_000);
+    unrefTimer(this.followerPingTimer as unknown as ReturnType<typeof setTimeout>);
+  }
+
+  private removeFollowerSubs(tabId: string): void {
+    this.followerLastSeen.delete(tabId);
+    let removed = false;
+    for (const [wireSubId, remote] of this.remoteSubs.entries()) {
+      if (remote.tabId === tabId) {
+        this.remoteSubs.delete(wireSubId);
+        this.sendRawWs({ type: "unsubscribe", subId: wireSubId });
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.maybeScheduleIdleClose();
+    }
+  }
+
+  private forwardServerMsgToFollower(
+    wireSubId: string,
+    tabId: string,
+    localSubId: string,
+    msg: ServerMessage,
+  ): void {
+    const remote = this.remoteSubs.get(wireSubId);
+    if (!remote) return;
+    if (msg.type === "subscribed") {
+      remote.version = msg.version;
+      remote.forceFresh = false;
+    } else if (msg.type === "snapshot" || msg.type === "patch") {
+      remote.version = msg.version;
+      remote.hasAppliedLiveState = true;
+      remote.forceFresh = false;
+    } else if (msg.type === "error" && msg.code === "REVOKED") {
+      this.remoteSubs.delete(wireSubId);
+      this.maybeScheduleIdleClose();
+    }
+    const localMsg = { ...msg, subId: localSubId } as ServerMessage;
+    this.postTabPacket({ type: "server_msg", targetTabId: tabId, msg: localMsg });
+  }
+
+  private handleTabPacket(packet: TabBridgePacket): void {
+    if (!packet || typeof packet !== "object" || this.closedPermanently) return;
+
+    if (this.tabRole === "leader") {
+      switch (packet.type) {
+        case "follower_hello": {
+          this.followerLastSeen.set(packet.tabId, Date.now());
+          this.postTabPacket({
+            type: "leader_hello",
+            leaderId: this.tabId,
+            bootId: this.bootId,
+          });
+          break;
+        }
+        case "follower_bye": {
+          this.removeFollowerSubs(packet.tabId);
+          break;
+        }
+        case "pong": {
+          this.followerLastSeen.set(packet.tabId, Date.now());
+          break;
+        }
+        case "client_msg": {
+          this.followerLastSeen.set(packet.tabId, Date.now());
+          const m = packet.msg;
+          const wireSubId = makeRemoteSubId(packet.tabId, m.subId);
+          if (m.type === "subscribe") {
+            this.clearCloseLinger();
+            const existing = this.remoteSubs.get(wireSubId);
+            const remote: RemoteSub = {
+              wireSubId,
+              tabId: packet.tabId,
+              localSubId: m.subId,
+              token: m.token,
+              version: m.version,
+              hasAppliedLiveState: existing?.hasAppliedLiveState ?? false,
+              forceFresh: Boolean(m.fresh),
+            };
+            this.remoteSubs.set(wireSubId, remote);
+            if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
+              this.sendRemoteSubscribe(remote);
+            } else {
+              this.ensureConnected();
+            }
+          } else if (m.type === "renew") {
+            const existing = this.remoteSubs.get(wireSubId);
+            if (existing) {
+              existing.token = m.token;
+              this.sendRawWs({ type: "renew", subId: wireSubId, token: m.token });
+            }
+          } else if (m.type === "unsubscribe") {
+            if (this.remoteSubs.delete(wireSubId)) {
+              this.sendRawWs({ type: "unsubscribe", subId: wireSubId });
+              this.maybeScheduleIdleClose();
+            }
+          }
+          break;
+        }
+      }
+      return;
+    }
+
+    if (this.tabRole === "follower") {
+      switch (packet.type) {
+        case "leader_hello": {
+          const leaderChanged = this.knownLeaderId !== packet.leaderId;
+          this.knownLeaderId = packet.leaderId;
+          const serverChanged =
+            packet.bootId !== null && this.bootId !== null && this.bootId !== packet.bootId;
+          if (packet.bootId !== null) {
+            this.bootId = packet.bootId;
+          }
+          if (serverChanged) {
+            for (const sub of this.subs.values()) {
+              sub.version = undefined;
+              if (sub.hasAppliedLiveState) {
+                sub.forceFresh = true;
+              }
+            }
+          }
+          // Only re-send subscriptions when attaching to a new leader (when the SAME leader
+          // reconnects to the server, it already re-subscribes all known `remoteSubs` directly).
+          if (leaderChanged && !this.pausedForVisibility) {
+            for (const sub of this.subs.values()) {
+              this.sendSubscribe(sub);
+            }
+          }
+          break;
+        }
+        case "leader_ws_close": {
+          if (!this.pausedForVisibility) {
+            for (const sub of this.subs.values()) {
+              if (sub.status !== "revoked") {
+                this.setStatus(sub, "reconnecting");
+              }
+            }
+          }
+          break;
+        }
+        case "server_msg": {
+          if (packet.targetTabId === this.tabId) {
+            this.handleServerMessage(packet.msg);
+          }
+          break;
+        }
+        case "ping": {
+          if (this.subs.size > 0) {
+            this.postTabPacket({ type: "pong", tabId: this.tabId });
+          }
+          break;
+        }
+      }
     }
   }
 
@@ -608,18 +988,21 @@ export class PGLivenClient {
           this.visibilityTimer = null;
           if (this.subs.size === 0) return;
           this.pausedForVisibility = true;
-          this.clearReconnectTimer();
-          if (this.ws) {
-            try {
-              this.ws.close(1000, "tab hidden idle pause");
-            } catch {
-              // ignore
-            }
-            this.ws = null;
-            this.receivedHello = false;
-          }
           for (const sub of this.subs.values()) {
+            this.send({ type: "unsubscribe", subId: sub.subId });
             this.setStatus(sub, "paused");
+          }
+          if (this.tabRole !== "follower" && this.remoteSubs.size === 0) {
+            this.clearReconnectTimer();
+            if (this.ws) {
+              try {
+                this.ws.close(1000, "tab hidden idle pause");
+              } catch {
+                // ignore
+              }
+              this.ws = null;
+              this.receivedHello = false;
+            }
           }
         }, this.visibilityPauseMs);
       } else {
@@ -632,7 +1015,17 @@ export class PGLivenClient {
           for (const sub of this.subs.values()) {
             this.setStatus(sub, "reconnecting");
           }
-          this.ensureConnected();
+          if (this.tabRole === "follower") {
+            for (const sub of this.subs.values()) {
+              this.sendSubscribe(sub);
+            }
+          } else if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
+            for (const sub of this.subs.values()) {
+              this.sendSubscribe(sub);
+            }
+          } else {
+            this.ensureConnected();
+          }
         }
       }
     };

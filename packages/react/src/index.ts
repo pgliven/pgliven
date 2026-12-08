@@ -18,6 +18,7 @@ import {
 import {
   createContext,
   createElement,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -31,6 +32,7 @@ interface PGLivenProviderDefaults {
   renewToken?: RenewTokenFn;
   renewIntervalMs?: number;
   visibilityPauseMs?: number;
+  sharedTab?: boolean;
 }
 
 interface PGLivenContextValue {
@@ -55,6 +57,8 @@ export interface PGLivenProviderProps {
   renewToken?: RenewTokenFn;
   renewIntervalMs?: number;
   visibilityPauseMs?: number;
+  /** Share 1 WebSocket across same-origin browser tabs (default `true`). */
+  sharedTab?: boolean;
   children: ReactNode;
 }
 
@@ -64,7 +68,16 @@ export interface PGLivenProviderProps {
  * SSR-safe: never instantiates a WebSocket during server rendering!
  */
 export function PGLivenProvider(props: PGLivenProviderProps) {
-  const { client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs, children } = props;
+  const {
+    client,
+    url,
+    renewUrl,
+    renewToken,
+    renewIntervalMs,
+    visibilityPauseMs,
+    sharedTab,
+    children,
+  } = props;
 
   const contextValue = useMemo<PGLivenContextValue>(() => {
     const defaults: PGLivenProviderDefaults = {
@@ -72,6 +85,7 @@ export function PGLivenProvider(props: PGLivenProviderProps) {
       renewToken,
       renewIntervalMs,
       visibilityPauseMs,
+      sharedTab,
     };
     if (client) {
       return { client, defaults };
@@ -87,10 +101,11 @@ export function PGLivenProvider(props: PGLivenProviderProps) {
         renewToken,
         renewIntervalMs,
         visibilityPauseMs,
+        sharedTab,
       }),
       defaults,
     };
-  }, [client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs]);
+  }, [client, url, renewUrl, renewToken, renewIntervalMs, visibilityPauseMs, sharedTab]);
 
   return createElement(PGLivenContext.Provider, { value: contextValue }, children);
 }
@@ -123,11 +138,54 @@ export interface UseLiveQueryOptions<T> {
   refresh?: () => Promise<AnyLiveQueryEnvelope<T> | void> | void;
 }
 
+export type OptimisticUpdater<T> = (rows: T[]) => T[];
+
+export interface OptimisticMutateOptions {
+  /**
+   * Max ms to keep a settled optimistic patch if the server mutation produced no row diff
+   * (default 1500ms). Normally cleared immediately when the live Postgres patch arrives.
+   */
+  reconcileTimeoutMs?: number;
+}
+
+export interface OptimisticPatch<T> {
+  id: number;
+  updater: OptimisticUpdater<T>;
+  settled: boolean;
+}
+
+/** Purely folds active optimistic layers on top of the latest authoritative Postgres rows. */
+export function foldOptimisticData<T>(base: T[], patches: readonly OptimisticPatch<T>[]): T[] {
+  if (patches.length === 0) return base;
+  let current = base;
+  for (const patch of patches) {
+    current = patch.updater(current);
+  }
+  return current;
+}
+
 export interface UseLiveQueryResult<T> {
   data: T[];
   isLoading: boolean;
   status: SubscriptionStatus;
   error: LiveError | undefined;
+  /**
+   * Applies a 0ms optimistic update on top of the live query data.
+   * Returns a `rollback()` callback to revert it manually; also clears automatically on the next
+   * authoritative live update from Postgres.
+   */
+  optimistic: (updater: OptimisticUpdater<T>) => () => void;
+  /**
+   * Runs an async mutation with a 0ms optimistic UI update:
+   * - Applies `updater` immediately on top of live data (survives concurrent unrelated patches).
+   * - Rolls back automatically if `action()` throws or rejects.
+   * - Reconciles cleanly without flicker once the real Postgres patch arrives.
+   */
+  mutate: <R>(
+    updater: OptimisticUpdater<T>,
+    action: () => Promise<R>,
+    options?: OptimisticMutateOptions,
+  ) => Promise<R>;
 }
 
 function isEnvelopeInput<T>(val: unknown): val is AnyLiveQueryEnvelope<T> {
@@ -214,13 +272,83 @@ export function useLiveQuery<T = unknown>(
   );
 
   const hasRemoteSource = Boolean(url) || sourceIsLoader;
-  const [data, setData] = useState<T[]>(() => initialHydrated?.data ?? []);
+  const [serverData, setServerData] = useState<T[]>(() => initialHydrated?.data ?? []);
+  const [patches, setPatches] = useState<OptimisticPatch<T>[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(
     () => !initialHydrated && hasRemoteSource && enabled,
   );
   const [status, setStatus] = useState<SubscriptionStatus>("connecting");
   const [error, setError] = useState<LiveError | undefined>(undefined);
   const [refetchNonce, setRefetchNonce] = useState(0);
+
+  const serverSeqRef = useRef(0);
+  const nextPatchIdRef = useRef(1);
+  const patchTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = patchTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  const removePatch = useCallback((id: number) => {
+    const timer = patchTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      patchTimersRef.current.delete(id);
+    }
+    if (!mountedRef.current) return;
+    setPatches((prev) => (prev.some((p) => p.id === id) ? prev.filter((p) => p.id !== id) : prev));
+  }, []);
+
+  const optimistic = useCallback(
+    (updater: OptimisticUpdater<T>) => {
+      const id = nextPatchIdRef.current++;
+      setPatches((prev) => [...prev, { id, updater, settled: true }]);
+      return () => removePatch(id);
+    },
+    [removePatch],
+  );
+
+  const mutate = useCallback(
+    async <R,>(
+      updater: OptimisticUpdater<T>,
+      action: () => Promise<R>,
+      mutateOptions?: OptimisticMutateOptions,
+    ): Promise<R> => {
+      const id = nextPatchIdRef.current++;
+      const startSeq = serverSeqRef.current;
+      setPatches((prev) => [...prev, { id, updater, settled: false }]);
+      try {
+        const result = await action();
+        if (serverSeqRef.current > startSeq) {
+          removePatch(id);
+        } else if (mountedRef.current) {
+          setPatches((prev) =>
+            prev.map((p) => (p.id === id ? { ...p, settled: true } : p)),
+          );
+          const timeoutMs = mutateOptions?.reconcileTimeoutMs ?? 1500;
+          if (timeoutMs > 0) {
+            const timer = setTimeout(() => {
+              patchTimersRef.current.delete(id);
+              removePatch(id);
+            }, timeoutMs);
+            patchTimersRef.current.set(id, timer);
+          }
+        }
+        return result;
+      } catch (err) {
+        removePatch(id);
+        throw err;
+      }
+    },
+    [removePatch],
+  );
 
   // Track which `initial.liveToken` + `sourceKey` pair we've already consumed so switching orgs/URLs
   // fetches cleanly without painting 1 stale frame of the previous tenant's rows, and resets
@@ -233,11 +361,16 @@ export function useLiveQuery<T = unknown>(
     setTracked({ token: initialToken, sourceKey });
     setRefetchNonce(0);
     setError(undefined);
+    if (sourceKey !== tracked.sourceKey) {
+      for (const t of patchTimersRef.current.values()) clearTimeout(t);
+      patchTimersRef.current.clear();
+      setPatches([]);
+    }
     if (initialHydrated && initialToken !== tracked.token) {
-      setData(initialHydrated.data);
+      setServerData(initialHydrated.data);
       setIsLoading(false);
     } else if (sourceKey !== tracked.sourceKey) {
-      setData([]);
+      setServerData([]);
       setIsLoading(hasRemoteSource && enabled);
     }
   }
@@ -269,7 +402,7 @@ export function useLiveQuery<T = unknown>(
     function attach(env: AnyLiveQueryEnvelope<T>) {
       if (cancelled) return;
       const hydrated = hydrateEnvelope<T>(env);
-      setData(hydrated.data);
+      setServerData(hydrated.data);
       setIsLoading(false);
 
       const targetClient =
@@ -328,7 +461,26 @@ export function useLiveQuery<T = unknown>(
       });
 
       const offData = sub.onData((nextRows) => {
-        if (!cancelled) setData(nextRows);
+        if (!cancelled) {
+          serverSeqRef.current += 1;
+          setServerData(nextRows);
+          setPatches((prev) => {
+            if (!prev.some((p) => p.settled)) return prev;
+            const remaining: OptimisticPatch<T>[] = [];
+            for (const p of prev) {
+              if (p.settled) {
+                const timer = patchTimersRef.current.get(p.id);
+                if (timer) {
+                  clearTimeout(timer);
+                  patchTimersRef.current.delete(p.id);
+                }
+              } else {
+                remaining.push(p);
+              }
+            }
+            return remaining;
+          });
+        }
       });
       const offStatus = sub.onStatus((nextStatus, nextErr) => {
         if (!cancelled) {
@@ -389,7 +541,9 @@ export function useLiveQuery<T = unknown>(
     };
   }, [sourceKey, enabled, explicitClient, initialToken, refetchNonce]);
 
-  return { data, isLoading, status, error };
+  const data = useMemo(() => foldOptimisticData(serverData, patches), [serverData, patches]);
+
+  return { data, isLoading, status, error, optimistic, mutate };
 }
 
 /** Minimal duck-typed interface matching `@tanstack/react-query`'s `QueryClient` (zero hard dependency!). */

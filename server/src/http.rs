@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -19,13 +20,14 @@ use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tower_http::cors::CorsLayer;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::brand;
-use crate::config::Config;
+use crate::config::{Config, normalize_pg_url};
 use crate::engine::{EngineError, LiveQueryEngine, SubscribeResponse};
 use crate::ingest::{RevocationStore, TriggerInbox};
 use crate::ticket::{TicketCodec, TicketError, verify_admin_secret};
@@ -156,6 +158,7 @@ pub struct AppState {
     /// True while a gate-open confirmation barrier is in progress (all concurrent subs
     /// arriving during this window get confirmed after the barrier!).
     gate_confirming: AtomicBool,
+    listener_wake: Notify,
     sockets_per_ip: DashMap<String, usize>,
     control_tx: broadcast::Sender<ControlSignal>,
 }
@@ -197,6 +200,7 @@ impl AppState {
             active_sockets: AtomicUsize::new(0),
             active_subscriptions: AtomicUsize::new(0),
             gate_confirming: AtomicBool::new(false),
+            listener_wake: Notify::new(),
             sockets_per_ip: DashMap::new(),
             control_tx,
         })
@@ -325,10 +329,137 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
     boot_admin_router(BootHandle::from_ready(state))
 }
 
-/// Spawns the background ingest loop (coalesced `/poke` + polling floor strictly while
-/// authenticated subscriptions > 0 + idle gate cooldown) and a separate background task for
-/// periodic DB revocation sync so `/poke` hot-path latency is never stalled by revocation polling.
+/// Spawns the background ingest loop (coalesced `/poke` + gated `pg_notify` instant wake +
+/// polling floor strictly while authenticated subscriptions > 0 + idle gate cooldown) and a
+/// separate background task for periodic DB revocation sync so `/poke` hot-path latency is
+/// never stalled by revocation polling.
 pub fn spawn_ingest_loop(state: Arc<AppState>) {
+    // Gated Postgres `LISTEN pgliven_wake` task:
+    // - Only connects while `active_subscriptions > 0`, and drops the connection as soon as the
+    //   idle gate closes so scale-to-zero DBs (Neon, etc.) still suspend cleanly with 0 sockets.
+    // - Wakes the ingest loop in <5ms for ANY Postgres writer (even without `pgliven.wrap(db)` or `/poke`).
+    // - Falls back silently to `/poke` + polling on transaction poolers where `LISTEN` is unsupported.
+    let listen_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let normalized_url = normalize_pg_url(&listen_state.config.database_url);
+        let Ok(opts) = PgConnectOptions::from_str(&normalized_url) else {
+            return;
+        };
+        let opts = opts.statement_cache_capacity(0);
+        let channel = TriggerInbox::wake_channel_name();
+        let mut warned_unavailable = false;
+        let mut failures: u32 = 0;
+
+        loop {
+            if !listen_state.inbox.is_leader() {
+                break;
+            }
+            if listen_state.active_subscriptions.load(Ordering::Acquire) == 0 {
+                tokio::select! {
+                    _ = listen_state.listener_wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                continue;
+            }
+
+            let connect_res = tokio::time::timeout(Duration::from_secs(10), async {
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(Duration::from_secs(10))
+                    .connect_with(opts.clone())
+                    .await?;
+                match PgListener::connect_with(&pool).await {
+                    Ok(listener) => Ok((pool, listener)),
+                    Err(e) => {
+                        pool.close().await;
+                        Err(e)
+                    }
+                }
+            })
+            .await;
+
+            let (listen_pool, mut listener) = match connect_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    failures += 1;
+                    if !warned_unavailable {
+                        warned_unavailable = true;
+                        warn!(
+                            error = %e,
+                            "Postgres LISTEN unavailable; falling back to /poke + polling"
+                        );
+                    } else {
+                        debug!(error = %e, "Postgres LISTEN reconnect failed");
+                    }
+                    let delay = Duration::from_secs((5u64 * (1u64 << failures.min(3))).min(30));
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(_) => {
+                    failures += 1;
+                    debug!("Postgres LISTEN connect timed out");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
+
+            if let Err(e) = listener.listen(&channel).await {
+                drop(listener);
+                listen_pool.close().await;
+                failures += 1;
+                if !warned_unavailable {
+                    warned_unavailable = true;
+                    warn!(
+                        channel = %channel,
+                        error = %e,
+                        "Postgres LISTEN failed (e.g. transaction pooler); using /poke + polling"
+                    );
+                }
+                let delay = Duration::from_secs((5u64 * (1u64 << failures.min(3))).min(30));
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+
+            if failures > 0 {
+                info!(channel = %channel, "Postgres LISTEN connected");
+            } else {
+                debug!(channel = %channel, "Postgres LISTEN active");
+            }
+            failures = 0;
+            warned_unavailable = false;
+
+            loop {
+                if !listen_state.inbox.is_leader() {
+                    drop(listener);
+                    listen_pool.close().await;
+                    return;
+                }
+                if listen_state.active_subscriptions.load(Ordering::Acquire) == 0
+                    && !listen_state.inbox.is_gate_open()
+                {
+                    debug!(channel = %channel, "dropping idle Postgres LISTEN connection");
+                    break;
+                }
+                tokio::select! {
+                    recv = listener.recv() => {
+                        match recv {
+                            Ok(_) => {
+                                listen_state.inbox.poke();
+                            }
+                            Err(e) => {
+                                debug!(error = %e, "Postgres LISTEN connection dropped; reconnecting");
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+            drop(listener);
+            listen_pool.close().await;
+        }
+    });
+
     // Separate background revocation sync (every 10s strictly while subscribers > 0 so Neon can sleep).
     let rev_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -894,6 +1025,9 @@ async fn handle_subscribe(
     } else {
         state.active_subscriptions.fetch_add(1, Ordering::AcqRel) + 1
     };
+    if subs_after > 0 {
+        state.listener_wake.notify_one();
+    }
     let opened_gate = state
         .inbox
         .set_active_subscribers(subs_after)

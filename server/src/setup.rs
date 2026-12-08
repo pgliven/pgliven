@@ -120,7 +120,7 @@ pub fn table_fn_slug(table: &TableInfo) -> String {
 /// when triggers are already up to date.
 pub fn table_trigger_hash(table: &TableInfo, bulk_threshold: usize) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"pgliven-trg-v2:");
+    hasher.update(b"pgliven-trg-v3:");
     hasher.update(table.schema.as_bytes());
     hasher.update(b".");
     hasher.update(table.name.as_bytes());
@@ -183,6 +183,7 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         END IF;
         {empty_check}
         INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
+        PERFORM pg_catalog.pg_notify('{s}_wake', '');
         RETURN NULL;
     END;
 "#
@@ -295,6 +296,7 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         END IF;
         IF _rc > {bulk_threshold} THEN
             INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
+            PERFORM pg_catalog.pg_notify('{s}_wake', '');
             RETURN NULL;
         END IF;
 
@@ -314,6 +316,7 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         EXCEPTION WHEN OTHERS THEN
             INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
         END;
+        PERFORM pg_catalog.pg_notify('{s}_wake', '');
         RETURN NULL;
     END;
 "#,
@@ -366,6 +369,7 @@ BEGIN
         RETURN NULL;
     END IF;
     INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
+    PERFORM pg_catalog.pg_notify('{s}_wake', '');
     RETURN NULL;
 END;
 $pgliven_fn$;

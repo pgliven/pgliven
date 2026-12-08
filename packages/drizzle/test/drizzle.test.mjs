@@ -619,7 +619,7 @@ test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_S
         PGLIVEN_PORT: String(port),
         PGLIVEN_SECRET: masterSecret,
         PGLIVEN_MAX_QUERY_ROWS: "1",
-        PGLIVEN_POLL_INTERVAL_MS: "500",
+        PGLIVEN_POLL_INTERVAL_MS: "30000",
         PGLIVEN_DEBOUNCE_MS: "0",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -695,12 +695,13 @@ test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_S
     const titles = orgsSub.getData()[0].tasks.map((t) => t.title).sort();
     assert.deepEqual(titles, ["Initial task", "Second live task"]);
 
-    // 5. Updating parent org name pushes live update to child findFirst({ with: { org: true } })!
-    await db.update(sdkOrgs).set({ name: "Acme Renamed" }).where(eq(sdkOrgs.id, "acme"));
+    // 5. Updating parent org name via RAW SQL (bypassing `pgliven.wrap(db)` and NEVER calling `/poke`!)
+    //    pushes live update in <1s even with PGLIVEN_POLL_INTERVAL_MS=30000 via gated `pg_notify`!
+    await pgSql`UPDATE sdk_e2e_orgs SET name = ${"Acme Renamed"} WHERE id = ${"acme"}`;
     await waitForCondition(
       () => firstSub.getData()[0]?.org?.name === "Acme Renamed",
-      4000,
-      "firstSub live parent org rename",
+      2500,
+      "firstSub live parent org rename via pg_notify without /poke",
     );
 
     // 6. Per-query `maxQueryRows` override: server global cap is 1, so default query on 2 rows fails

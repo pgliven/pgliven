@@ -207,6 +207,14 @@ impl TriggerInbox {
         self.is_leader.load(Ordering::Acquire)
     }
 
+    pub fn is_gate_open(&self) -> bool {
+        self.gate_open.load(Ordering::Acquire)
+    }
+
+    pub fn wake_channel_name() -> String {
+        format!("{}_wake", brand::SCHEMA_NAME)
+    }
+
     pub fn gate_epoch(&self) -> u64 {
         self.gate_epoch.load(Ordering::Acquire)
     }
