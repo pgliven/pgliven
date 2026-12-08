@@ -85,7 +85,6 @@ jobs:
   binaries:
     name: Build Binary (${{ matrix.target }})
     if: github.event_name == 'push'
-    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -166,8 +165,8 @@ jobs:
 
   docker:
     name: Docker Image (GHCR)
-    needs: binaries
-    if: ${{ always() && ((github.event_name == 'push' && needs.binaries.result == 'success') || github.event_name == 'workflow_dispatch') }}
+    needs: [test, binaries]
+    if: ${{ always() && ((github.event_name == 'push' && needs.test.result == 'success' && needs.binaries.result == 'success') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -253,7 +252,7 @@ jobs:
   github-release:
     name: GitHub Release & Checksums
     if: github.event_name == 'push'
-    needs: binaries
+    needs: [test, binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
