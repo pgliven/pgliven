@@ -76,6 +76,8 @@ pub struct Config {
     /// Revocations are retained at least this long so continuous renewal can never outlive revocation.
     pub max_session_age_secs: i64,
     pub max_query_rows: usize,
+    /// Hard upper ceiling on per-query `max_rows` overrides inside signed tickets (default 100,000).
+    pub max_query_rows_hard_limit: usize,
     pub max_concurrent_queries: usize,
     pub statement_timeout_ms: u64,
     pub max_sockets_per_ip: usize,
@@ -258,6 +260,12 @@ impl Config {
             });
         }
 
+        let max_query_rows: usize = env_parse_with(&get, "PGLIVEN_MAX_QUERY_ROWS", 5_000)?;
+        let max_query_rows_hard_limit: usize =
+            env_parse_with(&get, "PGLIVEN_MAX_QUERY_ROWS_HARD_LIMIT", 100_000)?
+                .max(max_query_rows)
+                .max(1);
+
         Ok(Self {
             database_url,
             admin_database_url,
@@ -281,7 +289,8 @@ impl Config {
             lease_ttl_secs: env_parse_with(&get, "PGLIVEN_LEASE_TTL_SECS", 30)?,
             max_ticket_ttl_secs,
             max_session_age_secs,
-            max_query_rows: env_parse_with(&get, "PGLIVEN_MAX_QUERY_ROWS", 5_000)?,
+            max_query_rows,
+            max_query_rows_hard_limit,
             max_concurrent_queries: env_parse_with(&get, "PGLIVEN_MAX_CONCURRENT_QUERIES", 32)?,
             statement_timeout_ms: env_parse_with(&get, "PGLIVEN_STATEMENT_TIMEOUT_MS", 5_000)?,
             max_sockets_per_ip: env_parse_with(&get, "PGLIVEN_MAX_SOCKETS_PER_IP", 100)?,
@@ -308,6 +317,16 @@ impl Config {
         self.allowed_schemas
             .iter()
             .any(|s| s == "*" || s == schema)
+    }
+
+    /// Resolves the effective row cap for a single query, honoring a backend-signed `ticket.max_rows`
+    /// override while clamping it safely within `1..=max_query_rows_hard_limit`.
+    pub fn resolve_max_query_rows(&self, ticket_override: Option<usize>) -> usize {
+        let ceiling = self.max_query_rows_hard_limit.max(self.max_query_rows).max(1);
+        match ticket_override {
+            Some(requested) => requested.clamp(1, ceiling),
+            None => self.max_query_rows.max(1),
+        }
     }
 }
 
@@ -505,5 +524,11 @@ mod tests {
         assert_eq!(cfg.admin_port, Some(4401));
         assert_eq!(cfg.install_mode, InstallMode::Auto);
         assert_eq!(InstallMode::parse("lazy").unwrap(), InstallMode::Auto);
+
+        // Per-query max_rows override resolves cleanly and clamps safely to hard ceiling
+        assert_eq!(cfg.resolve_max_query_rows(None), 5_000);
+        assert_eq!(cfg.resolve_max_query_rows(Some(20_000)), 20_000);
+        assert_eq!(cfg.resolve_max_query_rows(Some(0)), 1);
+        assert_eq!(cfg.resolve_max_query_rows(Some(9_999_999)), 100_000);
     }
 }

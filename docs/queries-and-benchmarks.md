@@ -21,7 +21,7 @@ npx pgliven explain --sql "SELECT id, title FROM tasks WHERE org_id = \$1"
 - **Plain tables only in V1:** Ordinary Postgres tables (`relkind = 'r'`). SQL `VIEW`s and partitioned parent tables (`relkind = 'p'`) are rejected cleanly.
 - **No raw `bytea` result columns:** Cast binary columns to `::text` or `encode(col, 'base64')` in `SELECT`.
 - **Drizzle custom decoders:** Built-in `Date`, `BigInt`, `Number`, `jsonb`, arrays, `.mapWith(Number | BigInt | String | Boolean)`, and nested `db.query.*` relations all work. Custom JS decoders (`customType()`, arbitrary `.mapWith(fn)`) are rejected because live patches stream from Rust as JSON.
-- **Row cap:** Defaults to 5,000 rows per live query (`PGLIVEN_MAX_QUERY_ROWS`).
+- **Row cap:** Defaults to 5,000 rows per live query (`PGLIVEN_MAX_QUERY_ROWS`). You can override it for a single query with `pgliven.query(..., { maxQueryRows: 20_000 })` (safely clamped to `PGLIVEN_MAX_QUERY_ROWS_HARD_LIMIT`, default `100_000`).
 - **External writes (`psql`, cron jobs, migrations):** Sync automatically within the polling floor (`PGLIVEN_POLL_INTERVAL_MS`, default 500 ms), whereas writes through `pgliven.wrap(db)` push in ~5–15 ms.
 
 ---

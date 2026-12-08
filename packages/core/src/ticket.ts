@@ -67,6 +67,8 @@ export interface CreateTicketInput {
   hash?: string;
   rls?: RlsContext;
   tags?: string[];
+  /** Optional per-query row cap override (positive integer; clamped on the server to `PGLIVEN_MAX_QUERY_ROWS_HARD_LIMIT`). */
+  maxRows?: number;
   ttlSecs?: number;
   origIat?: number;
 }
@@ -476,6 +478,11 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
     }
     const ttl = Math.max(10, Math.min(Math.floor(rawTtl), maxTtlSecs));
     const exp = now + ttl;
+    if (input.maxRows !== undefined) {
+      if (!Number.isFinite(input.maxRows) || Math.floor(input.maxRows) < 1) {
+        throw new Error(`Invalid maxRows: ${String(input.maxRows)} (must be a positive integer)`);
+      }
+    }
     const payload: TicketPayload = {
       sql: input.sql,
       params: input.params,
@@ -483,6 +490,7 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
       ...(input.hash !== undefined ? { hash: input.hash } : {}),
       ...(input.rls !== undefined ? { rls: input.rls } : {}),
       tags: input.tags ?? [],
+      ...(input.maxRows !== undefined ? { max_rows: Math.floor(input.maxRows) } : {}),
       iat: now,
       ...(input.origIat !== undefined ? { orig_iat: Math.floor(input.origIat) } : {}),
       exp,
@@ -536,6 +544,7 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
       pk: existing.pk,
       rls: opts?.rls ?? existing.rls,
       tags: opts?.tags ?? existing.tags,
+      ...(existing.max_rows !== undefined ? { maxRows: existing.max_rows } : {}),
       ttlSecs: boundedTtl,
       origIat,
     });

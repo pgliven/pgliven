@@ -568,12 +568,14 @@ test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_S
     `);
 
     // Boot server in PRODUCTION mode with ONLY DATABASE_URL + PGLIVEN_SECRET (no PGLIVEN_TABLES!)
+    // Also set global PGLIVEN_MAX_QUERY_ROWS=1 to prove per-query `{ maxQueryRows }` overrides it cleanly!
     serverProc = spawn(pglivenBin, ["serve"], {
       env: {
         ...process.env,
         DATABASE_URL: DB_URL,
         PGLIVEN_PORT: String(port),
         PGLIVEN_SECRET: masterSecret,
+        PGLIVEN_MAX_QUERY_ROWS: "1",
         PGLIVEN_POLL_INTERVAL_MS: "500",
         PGLIVEN_DEBOUNCE_MS: "0",
       },
@@ -654,6 +656,33 @@ test("end-to-end: db.query.* relational queries + postgres.js + single PGLIVEN_S
       "firstSub live parent org rename",
     );
 
+    // 6. Per-query `maxQueryRows` override: server global cap is 1, so default query on 2 rows fails
+    //    with ROW_LIMIT_EXCEEDED while a query signed with `{ maxQueryRows: 10 }` goes live cleanly!
+    const overrideEnv = await pgliven.query(
+      rawPgJsDb.select({ id: sdkTasks.id, title: sdkTasks.title }).from(sdkTasks).orderBy(asc(sdkTasks.id)),
+      { maxQueryRows: 10 },
+    );
+    assert.equal(overrideEnv.data.length, 2);
+    const overrideSub = wsClient.subscribe(overrideEnv);
+    await waitForCondition(() => overrideSub.getStatus() === "live", 4000, "overrideSub live with maxQueryRows=10");
+
+    // Verify default cap (no max_rows in ticket) still rejects 2 rows on the Rust server!
+    const defaultCapTok = await pgliven.server.createTicket({
+      sql: 'select "id", "title" from "sdk_e2e_tasks" order by "id" asc',
+      params: [],
+      pk: ["0"],
+      tags: ["cap-check"],
+    });
+    const capSub = wsClient.subscribe({ ...overrideEnv, liveToken: defaultCapTok });
+    let capErr = null;
+    capSub.onStatus((_st, err) => {
+      if (err) capErr = err;
+    });
+    await waitForCondition(() => capErr !== null, 4000, "default cap ROW_LIMIT_EXCEEDED");
+    assert.equal(capErr.code, "ROW_LIMIT_EXCEEDED");
+
+    capSub.unsubscribe();
+    overrideSub.unsubscribe();
     orgsSub.unsubscribe();
     firstSub.unsubscribe();
   } finally {

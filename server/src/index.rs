@@ -201,15 +201,16 @@ fn extra_conjuncts_match(extras: &[(String, HashSet<String>)], change: &TableCha
     true
 }
 
-/// Deterministic deduplication key: exact `(sql, params, pk, rls_role, sorted_rls_claims)`.
+/// Deterministic deduplication key: exact `(sql, params, pk, rls_role, sorted_rls_claims, max_rows)`.
 /// Never uses `pg_query` fingerprints (which strip constants and would leak across tenants!),
-/// and includes `pk` so two clients with different PK specs never share conflicting diff state.
+/// and includes `pk` and `max_rows` so two clients with different PK specs or row caps never share conflicting state.
 pub fn compute_query_id(
     sql: &str,
     params: &[Option<String>],
     pk: &[String],
     rls_role: Option<&str>,
     rls_claims: Option<&BTreeMap<String, String>>,
+    max_rows: Option<usize>,
 ) -> QueryId {
     use sha2::{Digest, Sha256};
     let payload = serde_json::json!({
@@ -218,6 +219,7 @@ pub fn compute_query_id(
         "pk": pk,
         "role": rls_role,
         "claims": rls_claims,
+        "max_rows": max_rows,
     });
     let bytes = serde_json::to_vec(&payload).expect("dedup key serializes");
     QueryId(hex::encode(Sha256::digest(&bytes)))
@@ -370,8 +372,10 @@ mod tests {
 
     #[test]
     fn compute_query_id_distinguishes_pk_specs() {
-        let q1 = compute_query_id("SELECT id, org_id FROM t", &[], &["id".into()], None, None);
-        let q2 = compute_query_id("SELECT id, org_id FROM t", &[], &["org_id".into()], None, None);
+        let q1 = compute_query_id("SELECT id, org_id FROM t", &[], &["id".into()], None, None, None);
+        let q2 = compute_query_id("SELECT id, org_id FROM t", &[], &["org_id".into()], None, None, None);
+        let q3 = compute_query_id("SELECT id, org_id FROM t", &[], &["id".into()], None, None, Some(20_000));
         assert_ne!(q1, q2);
+        assert_ne!(q1, q3);
     }
 }

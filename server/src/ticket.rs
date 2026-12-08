@@ -47,6 +47,9 @@ pub struct TicketPayload {
     /// Opaque revocation tags (e.g. `["user:42", "org:acme"]`).
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional per-query row limit override signed by the backend (clamped to server hard ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
     /// Issued-at Unix timestamp (seconds).
     pub iat: i64,
     /// Original issued-at timestamp carried across `renew()` calls so revoking a tag
@@ -315,6 +318,7 @@ mod tests {
                 claims: BTreeMap::from([("request.jwt.claim.sub".into(), "u1".into())]),
             }),
             tags: vec!["user:u1".into(), "org:org_acme".into()],
+            max_rows: None,
             iat: now,
             orig_iat: None,
             exp: now + 900,

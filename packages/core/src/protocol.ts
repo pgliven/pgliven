@@ -44,6 +44,8 @@ export interface TicketPayload {
   hash?: string;
   rls?: RlsContext;
   tags: string[];
+  /** Optional per-query row limit override signed by the backend (clamped to server hard ceiling). */
+  max_rows?: number;
   iat: number;
   /** Original issued-at timestamp carried across renewals so revocation cannot be bypassed. */
   orig_iat?: number;

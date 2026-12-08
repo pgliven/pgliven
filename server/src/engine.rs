@@ -83,12 +83,38 @@ struct QueryEntry {
     pre_encoded_params: Vec<PreEncodedParam>,
     pk_spec: Vec<String>,
     rls: Option<RlsClaims>,
+    max_rows: usize,
     relids: Vec<u32>,
     has_order_by: bool,
     tx: broadcast::Sender<Arc<EncodedQueryEvent>>,
     state: Mutex<QueryMutableState>,
     done_notify: Notify,
     subscribers: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+enum CachedQueryError {
+    RowLimitExceeded(usize),
+    UnsupportedColumnType(String),
+    Other(String),
+}
+
+impl CachedQueryError {
+    fn from_engine(err: &EngineError) -> Self {
+        match err {
+            EngineError::RowLimitExceeded(n) => Self::RowLimitExceeded(*n),
+            EngineError::UnsupportedColumnType(t) => Self::UnsupportedColumnType(t.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_engine(self) -> EngineError {
+        match self {
+            Self::RowLimitExceeded(n) => EngineError::RowLimitExceeded(n),
+            Self::UnsupportedColumnType(t) => EngineError::UnsupportedColumnType(t),
+            Self::Other(msg) => EngineError::QueryFailed(msg),
+        }
+    }
 }
 
 struct QueryMutableState {
@@ -99,7 +125,7 @@ struct QueryMutableState {
     cached_col_names: Vec<String>,
     cached_hash: Option<String>,
     version: u64,
-    last_error: Option<String>,
+    last_error: Option<CachedQueryError>,
 }
 
 struct CachedTable {
@@ -282,12 +308,14 @@ impl LiveQueryEngine {
 
         let rls_role = ticket.rls.as_ref().and_then(|r| r.role.as_deref());
         let rls_claims = ticket.rls.as_ref().map(|r| &r.claims);
+        let effective_max_rows = self.config.resolve_max_query_rows(ticket.max_rows);
         let query_id = compute_query_id(
             &ticket.sql,
             &ticket.params,
             &ticket.pk,
             rls_role,
             rls_claims,
+            ticket.max_rows.map(|_| effective_max_rows),
         );
 
         // FAST PATH 1: Query already active -> 0 catalog queries, 0 lock contention!
@@ -413,6 +441,7 @@ impl LiveQueryEngine {
             pre_encoded_params,
             pk_spec: ticket.pk.clone(),
             rls: ticket.rls.clone(),
+            max_rows: effective_max_rows,
             relids,
             has_order_by: parsed.has_order_by,
             tx: tx.clone(),
@@ -585,12 +614,14 @@ impl LiveQueryEngine {
         self.validate_rls(&new_ticket.rls)?;
         let rls_role = new_ticket.rls.as_ref().and_then(|r| r.role.as_deref());
         let rls_claims = new_ticket.rls.as_ref().map(|r| &r.claims);
+        let effective_max_rows = self.config.resolve_max_query_rows(new_ticket.max_rows);
         let new_qid = compute_query_id(
             &new_ticket.sql,
             &new_ticket.params,
             &new_ticket.pk,
             rls_role,
             rls_claims,
+            new_ticket.max_rows.map(|_| effective_max_rows),
         );
         Ok(&new_qid == existing_query_id)
     }
@@ -789,7 +820,7 @@ impl LiveQueryEngine {
                 let st = entry.state.lock().await;
                 if st.generation >= target_gen || st.run_state == RunState::Idle {
                     if let Some(err) = &st.last_error {
-                        return Err(EngineError::QueryFailed(err.clone()));
+                        return Err(err.clone().into_engine());
                     }
                     if let Some(rows) = &st.cached_rows {
                         return Ok((st.version, rows.clone()));
@@ -937,7 +968,7 @@ async fn run_single_flight_loop(
                 let had_cached = {
                     let mut st = entry.state.lock().await;
                     let had = st.cached_rows.is_some();
-                    st.last_error = Some(e.to_string());
+                    st.last_error = Some(CachedQueryError::from_engine(&e));
                     st.generation += 1;
                     st.run_state = RunState::Idle;
                     had
@@ -1052,15 +1083,15 @@ async fn execute_readonly_standalone(
         let mut col_names: Vec<String> = Vec::new();
         let mut canonical_rows: Vec<Vec<Value>> = Vec::new();
 
-        // Stream rows so exceeding `max_query_rows` aborts early without OOMing!
+        // Stream rows so exceeding `entry.max_rows` aborts early without OOMing!
         {
             let mut stream = sqlx::query_with(&entry.sql, args)
                 .persistent(false)
                 .fetch(&mut *conn);
             while let Some(row_res) = stream.next().await {
                 let row = row_res?;
-                if canonical_rows.len() >= config.max_query_rows {
-                    return Err(EngineError::RowLimitExceeded(config.max_query_rows));
+                if canonical_rows.len() >= entry.max_rows {
+                    return Err(EngineError::RowLimitExceeded(entry.max_rows));
                 }
                 if col_names.is_empty() {
                     col_names = row

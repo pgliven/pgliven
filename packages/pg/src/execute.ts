@@ -81,7 +81,11 @@ export async function executeCanonicalQuery(
 
   const client = await pool.connect();
   const timeoutMs = options?.statementTimeoutMs ?? 5000;
-  const maxRows = options?.maxQueryRows ?? 5000;
+  const rawMaxRows = options?.maxQueryRows ?? 5000;
+  if (!Number.isFinite(rawMaxRows) || Math.floor(rawMaxRows) < 1) {
+    throw new Error(`Invalid maxQueryRows: ${String(rawMaxRows)} (must be a positive integer)`);
+  }
+  const maxRows = Math.floor(rawMaxRows);
 
   try {
     await client.query("BEGIN TRANSACTION READ ONLY");
@@ -252,6 +256,7 @@ export async function runLivePgQuery<T = Record<string, unknown>>(
     hash,
     rls: options?.rls,
     tags: options?.tags ?? [],
+    ...(options?.maxQueryRows !== undefined ? { maxRows: Math.floor(options.maxQueryRows) } : {}),
     ttlSecs: options?.ttlSecs,
   });
 

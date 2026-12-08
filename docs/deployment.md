@@ -57,7 +57,8 @@ PGLIVEN_URL=https://live.yourdomain.com
 | `PGLIVEN_ALLOWED_RLS_ROLES` | No | *(empty)* | Allowlisted Postgres roles for `rls.role` switching. |
 | `PGLIVEN_ALLOWED_RLS_PREFIXES` | No | `request.,app.` | Allowed GUC prefixes for `rls.claims`. |
 | `PGLIVEN_POLL_INTERVAL_MS` | No | `500` | Background polling floor while ≥1 subscriber is active (catches external `psql` writes). |
-| `PGLIVEN_MAX_QUERY_ROWS` | No | `5000` | Maximum rows per live query. |
+| `PGLIVEN_MAX_QUERY_ROWS` | No | `5000` | Default maximum rows per live query (overridable per query via `pgliven.query(..., { maxQueryRows })`). |
+| `PGLIVEN_MAX_QUERY_ROWS_HARD_LIMIT` | No | `100000` | Hard safety ceiling on per-query `maxQueryRows` overrides so one query can never OOM the server. |
 | `PGLIVEN_STATEMENT_TIMEOUT_MS` | No | `5000` | Read-only SQL statement timeout. |
 
 ### App SDK (`@pgliven/drizzle`, `@pgliven/pg`, `@pgliven/core`)
