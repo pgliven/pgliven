@@ -1,6 +1,7 @@
 import {
   createPGLivenServer,
   toLiveResponse,
+  toWireEnvelope,
   type AnyLiveQueryEnvelope,
   type LiveQueryEnvelope,
   type PGLivenServerClient,
@@ -8,6 +9,7 @@ import {
   type PokeOptions,
   type RenewHandlerFactory,
   type RenewOptions,
+  type WireLiveQueryEnvelope,
 } from "@pgliven/core";
 import {
   runLivePgQuery,
@@ -114,6 +116,11 @@ export interface DrizzlePGLivenClient {
   /** Serializes an envelope as a compact, BigInt-safe JSON `Response` with `Cache-Control: no-store`. */
   json<T>(envelope: AnyLiveQueryEnvelope<T>, init?: ResponseInit): Response;
   /**
+   * Strips hydrated `data` and returns the compact, JSON-safe `WireLiveQueryEnvelope<T>`.
+   * Ideal for typed RPC frameworks like Hono (`c.header("Cache-Control", "no-store"); return c.json(pgliven.wire(env))`).
+   */
+  wire<T>(envelope: AnyLiveQueryEnvelope<T>): WireLiveQueryEnvelope<T>;
+  /**
    * Wraps a Drizzle `db` instance (`node-postgres` or `postgres.js`) so writes & committed
    * transactions automatically call `POST /poke`.
    */
@@ -216,6 +223,7 @@ export function createPGLiven(
       } as LiveQueryOptions & { columns?: import("@pgliven/core").ColumnDescriptor[] });
     },
     json: (envelope, init) => toLiveResponse(envelope, init),
+    wire: (envelope) => toWireEnvelope(envelope),
     wrap<TDb extends object>(db: TDb, options?: WrapDrizzleOptions): TDb {
       return wrapDrizzleDb(server, db, options);
     },

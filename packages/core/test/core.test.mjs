@@ -269,8 +269,43 @@ test("single PGLIVEN_SECRET HKDF matches Rust golden vector, embeds publicUrl, a
     });
     assert.equal(env.url, "https://live.example.com");
     assert.equal(toWireEnvelope(env).url, "https://live.example.com");
-    assert.equal(hydrateEnvelope(toWireEnvelope(env)).url, "https://live.example.com");
+    assert.equal(server.wire(env).url, "https://live.example.com");
+    assert.equal("data" in server.wire(env), false);
+    assert.equal(hydrateEnvelope(server.wire(env)).url, "https://live.example.com");
   } finally {
     console.warn = origWarn;
+  }
+});
+
+test("createPGLivenServer resolves PGLIVEN_SECRET lazily on first use (safe at module top-level)", async () => {
+  const prevSecret = process.env.PGLIVEN_SECRET;
+  const prevKeys = process.env.PGLIVEN_TICKET_KEYS;
+  const prevAdmin = process.env.PGLIVEN_ADMIN_SECRET;
+  delete process.env.PGLIVEN_SECRET;
+  delete process.env.PGLIVEN_TICKET_KEYS;
+  delete process.env.PGLIVEN_ADMIN_SECRET;
+  try {
+    // Must NOT throw during module import / build / drizzle-kit / health checks!
+    const server = createPGLivenServer();
+    assert.equal(server.url, "http://127.0.0.1:4400");
+
+    // Throws cleanly when an operation actually requires the secret
+    await assert.rejects(
+      () => server.createTicket({ sql: "SELECT 1", params: [], pk: [] }),
+      /Missing PGLiven secret/i,
+    );
+
+    // Once env is populated at runtime, the same top-level instance works seamlessly
+    process.env.PGLIVEN_SECRET = "lazy-runtime-secret-at-least-32-chars!!";
+    const tok = await server.createTicket({ sql: "SELECT 1", params: [], pk: [] });
+    const verified = await server.verifyTicket(tok);
+    assert.equal(verified.sql, "SELECT 1");
+  } finally {
+    if (prevSecret !== undefined) process.env.PGLIVEN_SECRET = prevSecret;
+    else delete process.env.PGLIVEN_SECRET;
+    if (prevKeys !== undefined) process.env.PGLIVEN_TICKET_KEYS = prevKeys;
+    else delete process.env.PGLIVEN_TICKET_KEYS;
+    if (prevAdmin !== undefined) process.env.PGLIVEN_ADMIN_SECRET = prevAdmin;
+    else delete process.env.PGLIVEN_ADMIN_SECRET;
   }
 });

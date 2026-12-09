@@ -1,6 +1,7 @@
 import {
   createPGLivenServer,
   toLiveResponse,
+  toWireEnvelope,
   type AnyLiveQueryEnvelope,
   type LiveQueryEnvelope,
   type PGLivenServerClient,
@@ -8,6 +9,7 @@ import {
   type PokeOptions,
   type RenewHandlerFactory,
   type RenewOptions,
+  type WireLiveQueryEnvelope,
 } from "@pgliven/core";
 import type { Pool } from "pg";
 
@@ -88,6 +90,11 @@ export interface PGLivenClient {
   ): Promise<LiveQueryEnvelope<T>>;
   /** Serializes an envelope as a compact, BigInt-safe JSON `Response` with `Cache-Control: no-store`. */
   json<T>(envelope: AnyLiveQueryEnvelope<T>, init?: ResponseInit): Response;
+  /**
+   * Strips hydrated `data` and returns the compact, JSON-safe `WireLiveQueryEnvelope<T>`.
+   * Ideal for typed RPC frameworks like Hono (`c.header("Cache-Control", "no-store"); return c.json(pgliven.wire(env))`).
+   */
+  wire<T>(envelope: AnyLiveQueryEnvelope<T>): WireLiveQueryEnvelope<T>;
   /** Wraps a `pg.Pool` so writes automatically call `POST /poke` strictly after commit. */
   wrap<P extends Pool>(pool: P, options?: WrapPgOptions): P;
   poke(opts?: PokeOptions): Promise<void>;
@@ -147,6 +154,7 @@ export function createPGLiven(poolOrConfig: Pool | PGLivenConfig = {}): PGLivenC
       return runLivePgQuery<T>(server, targetPool, sql, params, options);
     },
     json: (envelope, init) => toLiveResponse(envelope, init),
+    wire: (envelope) => toWireEnvelope(envelope),
     wrap<P extends Pool>(pool: P, options?: WrapPgOptions): P {
       return wrapPgPool(server, pool, options);
     },

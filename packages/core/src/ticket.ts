@@ -1,5 +1,6 @@
 import { BRAND } from "./brand.js";
-import type { RlsContext, TicketPayload } from "./protocol.js";
+import { toWireEnvelope } from "./mapper.js";
+import type { AnyLiveQueryEnvelope, RlsContext, TicketPayload, WireLiveQueryEnvelope } from "./protocol.js";
 import { createRenewHandlers, type RenewHandlerFactory } from "./route.js";
 
 function asciiBytes(s: string): Uint8Array {
@@ -407,6 +408,11 @@ export interface PGLivenServerClient {
    */
   readonly renewHandler: RenewHandlerFactory;
   /**
+   * Strips hydrated `data` from an envelope, returning the compact, JSON-safe `WireLiveQueryEnvelope<T>`.
+   * Ideal for typed RPC frameworks like Hono (`c.header("Cache-Control", "no-store"); return c.json(pgliven.wire(env))`).
+   */
+  wire<T>(envelope: AnyLiveQueryEnvelope<T>): WireLiveQueryEnvelope<T>;
+  /**
    * Non-blocking wake nudge (`POST /poke`). Safe to fire-and-forget; polling floor is always the backstop.
    */
   poke(opts?: PokeOptions): Promise<void>;
@@ -422,51 +428,62 @@ export interface PGLivenServerClient {
  * (or explicit `PGLIVEN_TICKET_KEYS` / `PGLIVEN_ADMIN_SECRET` overrides) automatically from `process.env`.
  */
 export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenServerClient {
-  const rawUrl = config.url ?? readEnv(`${BRAND.envPrefix}_URL`) ?? `http://127.0.0.1:${BRAND.defaultPort}`;
-  const baseUrl = rawUrl.replace(/\/+$/, "");
+  const resolveBaseUrl = (): string => {
+    const rawUrl =
+      config.url ?? readEnv(`${BRAND.envPrefix}_URL`) ?? `http://127.0.0.1:${BRAND.defaultPort}`;
+    return rawUrl.replace(/\/+$/, "");
+  };
 
-  const rawPublicUrl =
-    config.publicUrl ??
-    readEnv(`${BRAND.envPrefix}_PUBLIC_URL`) ??
-    readEnv(`NEXT_PUBLIC_${BRAND.envPrefix}_URL`) ??
-    baseUrl;
-  const publicUrl = rawPublicUrl.replace(/\/+$/, "");
+  const resolvePublicUrl = (): string => {
+    const rawPublicUrl =
+      config.publicUrl ??
+      readEnv(`${BRAND.envPrefix}_PUBLIC_URL`) ??
+      readEnv(`NEXT_PUBLIC_${BRAND.envPrefix}_URL`) ??
+      resolveBaseUrl();
+    return rawPublicUrl.replace(/\/+$/, "");
+  };
 
-  const explicitTicketKeys = config.ticketKeys ?? readEnv(`${BRAND.envPrefix}_TICKET_KEYS`);
-  const explicitAdminSecret = config.adminSecret ?? readEnv(`${BRAND.envPrefix}_ADMIN_SECRET`);
-  const rawMasterSecret = config.secret ?? readEnv(`${BRAND.envPrefix}_SECRET`);
-  const masterSecret = rawMasterSecret?.trim() || undefined;
-
-  if (!explicitTicketKeys && !masterSecret) {
-    throw new Error(
-      `Missing PGLiven secret: pass \`secret\` / \`ticketKeys\` or set ${BRAND.envPrefix}_SECRET (run \`npx pgliven keygen\`)`,
-    );
-  }
-  if (!explicitAdminSecret && !masterSecret) {
-    throw new Error(
-      `Missing PGLiven admin secret: pass \`secret\` / \`adminSecret\` or set ${BRAND.envPrefix}_SECRET (or ${BRAND.envPrefix}_ADMIN_SECRET)`,
-    );
-  }
-  if ((!explicitTicketKeys || !explicitAdminSecret) && masterSecret && masterSecret.length < 16) {
-    throw new Error(
-      `${BRAND.envPrefix}_SECRET must be at least 16 bytes (32+ bytes in production; run \`npx pgliven keygen\`)`,
-    );
-  }
-
-  const parsedExplicitTicketKeys = explicitTicketKeys ? parseTicketKeys(explicitTicketKeys) : null;
+  // Resolve secrets lazily on first actual ticket/poke/revoke operation so top-level
+  // `export const pgliven = createPGLiven(db)` never crashes builds, migrations, or `/health`
+  // when runtime secrets are not yet loaded.
+  let cachedExplicitTicketKeys: { primaryKid: string; keys: Map<string, Uint8Array> } | null = null;
+  let cachedMasterSecret: string | null = null;
   let derivedPromise: Promise<DerivedMasterKeys> | null = null;
-  function getDerivedMaster(): Promise<DerivedMasterKeys> {
-    if (!derivedPromise) {
-      derivedPromise = deriveMasterSecretKeys(masterSecret!);
+
+  function resolveMasterSecretOrThrow(missingMessage: string): string {
+    const rawMasterSecret = config.secret ?? readEnv(`${BRAND.envPrefix}_SECRET`);
+    const masterSecret = rawMasterSecret?.trim() || undefined;
+    if (!masterSecret) {
+      throw new Error(missingMessage);
+    }
+    if (masterSecret.length < 16) {
+      throw new Error(
+        `${BRAND.envPrefix}_SECRET must be at least 16 bytes (32+ bytes in production; run \`npx pgliven keygen\`)`,
+      );
+    }
+    return masterSecret;
+  }
+
+  function getDerivedMaster(missingMessage: string): Promise<DerivedMasterKeys> {
+    const masterSecret = resolveMasterSecretOrThrow(missingMessage);
+    if (!derivedPromise || cachedMasterSecret !== masterSecret) {
+      cachedMasterSecret = masterSecret;
+      derivedPromise = deriveMasterSecretKeys(masterSecret);
     }
     return derivedPromise;
   }
 
   async function resolveTicketKeys(): Promise<{ primaryKid: string; keys: Map<string, Uint8Array> }> {
-    if (parsedExplicitTicketKeys) {
-      return parsedExplicitTicketKeys;
+    const explicitTicketKeys = config.ticketKeys ?? readEnv(`${BRAND.envPrefix}_TICKET_KEYS`);
+    if (explicitTicketKeys) {
+      if (!cachedExplicitTicketKeys) {
+        cachedExplicitTicketKeys = parseTicketKeys(explicitTicketKeys);
+      }
+      return cachedExplicitTicketKeys;
     }
-    const derived = await getDerivedMaster();
+    const derived = await getDerivedMaster(
+      `Missing PGLiven secret: pass \`secret\` / \`ticketKeys\` or set ${BRAND.envPrefix}_SECRET (run \`npx pgliven keygen\`)`,
+    );
     return {
       primaryKid: derived.kid,
       keys: new Map([[derived.kid, derived.ticketKey]]),
@@ -474,10 +491,13 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
   }
 
   async function resolveAdminSecret(): Promise<string> {
+    const explicitAdminSecret = config.adminSecret ?? readEnv(`${BRAND.envPrefix}_ADMIN_SECRET`);
     if (explicitAdminSecret) {
       return explicitAdminSecret;
     }
-    const derived = await getDerivedMaster();
+    const derived = await getDerivedMaster(
+      `Missing PGLiven admin secret: pass \`secret\` / \`adminSecret\` or set ${BRAND.envPrefix}_SECRET (or ${BRAND.envPrefix}_ADMIN_SECRET)`,
+    );
     return derived.adminSecret;
   }
 
@@ -601,6 +621,7 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
       (timer as { unref?: () => void }).unref?.();
     }
     const promise = (async () => {
+      const baseUrl = resolveBaseUrl();
       const secretHeader = await resolveAdminSecret();
       const res = await fetchFn(`${baseUrl}/poke`, {
         method: "POST",
@@ -627,7 +648,7 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
           warnedPokeError = true;
           const detail = err instanceof Error ? err.message : String(err);
           console.warn(
-            `[pgliven] POST ${baseUrl}/poke failed (${detail}). Check ${BRAND.envPrefix}_URL — falling back to polling until reachable.`,
+            `[pgliven] POST ${resolveBaseUrl()}/poke failed (${detail}). Check ${BRAND.envPrefix}_URL — falling back to polling until reachable.`,
           );
         }
       })
@@ -648,6 +669,7 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
     if (tags.length === 0) {
       throw new Error("revoke() requires at least one tag");
     }
+    const baseUrl = resolveBaseUrl();
     const secretHeader = await resolveAdminSecret();
     const minRetention = Math.max(maxSessionAgeSecs, maxTtlSecs);
     const res = await fetchFn(`${baseUrl}/revoke`, {
@@ -670,14 +692,19 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
   const renewHandler = createRenewHandlers({ renewWithMeta });
 
   return {
-    url: baseUrl,
-    publicUrl,
+    get url() {
+      return resolveBaseUrl();
+    },
+    get publicUrl() {
+      return resolvePublicUrl();
+    },
     createTicket,
     createTicketWithMeta,
     verifyTicket,
     renew,
     renewWithMeta,
     renewHandler,
+    wire: (envelope) => toWireEnvelope(envelope),
     poke,
     revoke,
   };

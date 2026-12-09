@@ -98,10 +98,49 @@ export function TaskList({ initial }: { initial: Awaited<ReturnType<typeof getTa
 }
 ```
 
-**Prefer Server Actions, tRPC, TanStack Start, or REST endpoints?** `useLiveQuery` supports all three:
+**Using Vite+ / Hono / Expo (React Native) / Express?** PGLiven treats SPAs, mobile, and standalone API servers as first-class:
 
 ```tsx
-// Server Action / tRPC / TanStack Start function (zero /api/* routes)
+// Vite+ SPA (cross-origin cookies)
+<PGLivenProvider
+  baseUrl={import.meta.env.VITE_API_URL}
+  credentials="include"
+  renewUrl="/api/pgliven/renew"
+>
+
+// Expo / React Native (Bearer token + AppState background pause)
+<PGLivenProvider
+  baseUrl={process.env.EXPO_PUBLIC_API_URL!}
+  headers={async () => ({ Authorization: `Bearer ${await getToken()}` })}
+  renewUrl="/api/pgliven/renew"
+  paused={appState !== "active"}
+>
+```
+
+```ts
+// Hono API: drop-in /renew route + typed Hono RPC live query endpoint
+app.post(
+  "/api/pgliven/renew",
+  pgliven.renewHandler.hono({
+    authorize: ({ ticket, request: c }) => {
+      const user = c.get("user");
+      if (!user) return { allow: false, status: 401 };
+      return ticket.tags.includes(`user:${user.id}`);
+    },
+  }),
+);
+
+app.get("/api/tasks", async (c) => {
+  const env = await pgliven.query(db.select().from(tasks));
+  c.header("Cache-Control", "no-store");
+  return c.json(pgliven.wire(env)); // preserves Hono RPC (hc<AppType>) types!
+});
+```
+
+**Prefer Server Actions, tRPC, TanStack Start, or REST endpoints?** `useLiveQuery` supports all of them:
+
+```tsx
+// Server Action / tRPC / Hono RPC / TanStack Start loader
 const { data } = useLiveQuery(() => getTasks(orgId), { deps: [orgId] });
 
 // REST API route
@@ -115,7 +154,7 @@ Using **raw `pg`** without Drizzle? Use `@pgliven/pg` (`createPGLiven(pool)`).
 
 ## Documentation
 
-- **[Getting Started & SDK Guide](docs/getting-started.md)** — Server Components, Server Actions, tRPC, REST routes, Drizzle (`pg` & `postgres.js`), raw `pg`, TanStack Query.
+- **[Getting Started & SDK Guide](docs/getting-started.md)** — Next.js, Hono (incl. Hono RPC), Vite+ SPAs, Expo / React Native, Express/Fastify, Drizzle (`pg` & `postgres.js`), raw `pg`, TanStack Query, and drop-in `renewHandler`.
 - **[Deployment & Env Reference](docs/deployment.md)** — Dokploy, Docker, Neon, Supabase, PgBouncer, and all environment variables.
 - **[Security, Auth & Permissions](docs/security-and-auth.md)** — How signed query tokens work, SQL/RLS permissions, and optional `revoke()` / `/renew`.
 - **[Query Rules & Benchmarks](docs/queries-and-benchmarks.md)** — Keyed vs wildcard invalidation, limitations, and how to reproduce benchmarks.
@@ -157,8 +196,9 @@ Reproduce locally with `pnpm db:up && pnpm bench`. See [docs/queries-and-benchma
 | **Postgres 14–18** (Neon, Supabase, RDS, Railway, Fly, Dokploy, PgBouncer) | Supported | Transaction pooling safe (`statement_cache_capacity(0)`). No WAL slots or extensions. Plain tables (`relkind = 'r'`). |
 | **Drizzle ORM** (`@pgliven/drizzle`) | Supported | Both `db.select().from(...)` AND `db.query.*.findMany()` / `findFirst()` with nested `with: { ... }` relations, using **`node-postgres` (`pg`)** or **`postgres.js`**. |
 | **`node-postgres` (`pg`)** (`@pgliven/pg`) | Supported | Any parameterized `SELECT` + transaction-aware `pgliven.wrap(pool)`. |
-| **React 18 / 19 & Next.js App Router** (`@pgliven/react`) | Supported | `useLiveQuery(initial)`, `useLiveQuery(() => loader())`, `useLiveQuery("/api/...")`, and `useLiveTanStackQuery()`. |
-| **Vanilla Browser / Node** (`@pgliven/client`) | Supported | Zero-dependency multiplexed WebSocket client. |
+| **React 18 / 19, Next.js, Vite+ & Expo / React Native** (`@pgliven/react`) | Supported | `useLiveQuery(initial \| loader \| url)`, optimistic `mutate()`, `useLiveTanStackQuery()`, cross-origin `baseUrl` / `credentials` / async `headers`, and declarative `paused`. |
+| **Backend Route Helpers** (`@pgliven/core`, `@pgliven/pg`, `@pgliven/drizzle`) | Supported | Drop-in `pgliven.renewHandler` (Next.js App Router, Hono, Node/Express, Fastify, SvelteKit/Astro/Remix, + `.custom(...)`) and `pgliven.wire(env)` for typed RPCs. |
+| **Vanilla Browser / Node / RN** (`@pgliven/client`) | Supported | Zero-dependency multiplexed WebSocket client with automatic multi-tab socket sharing (`BroadcastChannel` + Web Locks). |
 
 ---
 
