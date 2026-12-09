@@ -120,24 +120,16 @@ export interface RenewFrameworkAdapter<
 export interface HonoContextLike {
   req: {
     raw: Request;
-    method?: string;
-    json?: () => Promise<unknown>;
+    readonly method?: string;
+    json?(): Promise<unknown>;
   };
-  newResponse?: (
-    data: string | null,
-    status?: number,
-    headers?: Record<string, string>,
-  ) => Response;
 }
 
 /** Minimal structural shape for Node `IncomingMessage` / Express / Next.js Pages Router `req`. */
 export interface NodeReqLike {
   method?: string;
-  headers?: Record<string, string | string[] | undefined>;
+  headers?: { [key: string]: string | string[] | undefined };
   body?: unknown;
-  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
-  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
-  destroy?: () => unknown;
 }
 
 /** Minimal structural shape for Node `ServerResponse` / Express / Next.js Pages Router `res`. */
@@ -151,14 +143,11 @@ export interface NodeResLike {
 export interface FastifyRequestLike {
   method: string;
   body?: unknown;
-  headers?: Record<string, string | string[] | undefined>;
 }
 
 /** Minimal structural shape for Fastify's `FastifyReply`. */
 export interface FastifyReplyLike {
-  code(statusCode: number): FastifyReplyLike;
-  headers?(values: Record<string, string>): FastifyReplyLike;
-  header?(name: string, value: string): FastifyReplyLike;
+  code(statusCode: number): unknown;
   send(payload?: unknown): unknown;
 }
 
@@ -551,7 +540,11 @@ async function readNodeJsonBody(
     return { bodyTooLarge: true };
   }
 
-  if (typeof req.on !== "function") {
+  const streamReq = req as NodeReqLike & {
+    on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+    removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  };
+  if (typeof streamReq.on !== "function") {
     return { parseError: true };
   }
 
@@ -564,9 +557,9 @@ async function readNodeJsonBody(
     const finish = (out: { body?: unknown; bodyTooLarge?: boolean; parseError?: boolean }) => {
       if (settled) return;
       settled = true;
-      req.removeListener?.("data", onData);
-      req.removeListener?.("end", onEnd);
-      req.removeListener?.("error", onError);
+      streamReq.removeListener?.("data", onData);
+      streamReq.removeListener?.("end", onEnd);
+      streamReq.removeListener?.("error", onError);
       resolve(out);
     };
 
@@ -608,9 +601,9 @@ async function readNodeJsonBody(
 
     const onError = () => finish({ parseError: true });
 
-    req.on!("data", onData);
-    req.on!("end", onEnd);
-    req.on!("error", onError);
+    streamReq.on!("data", onData);
+    streamReq.on!("end", onEnd);
+    streamReq.on!("error", onError);
   });
 }
 
@@ -651,8 +644,17 @@ export const honoRenewAdapter: RenewFrameworkAdapter<[HonoContextLike], HonoCont
   },
   writeResult(result, c) {
     const payload = JSON.stringify(result.body);
-    if (typeof c.newResponse === "function") {
-      return c.newResponse(payload, result.status, result.headers);
+    const maybeNewResponse = (
+      c as {
+        newResponse?: (
+          data: string | null,
+          status?: RenewHttpStatus,
+          headers?: Record<string, string>,
+        ) => Response;
+      }
+    ).newResponse;
+    if (typeof maybeNewResponse === "function") {
+      return maybeNewResponse.call(c, payload, result.status, result.headers);
     }
     return new Response(payload, {
       status: result.status,
@@ -706,11 +708,15 @@ export const fastifyRenewAdapter: RenewFrameworkAdapter<
   },
   writeResult(result, _request, reply) {
     reply.code(result.status);
-    if (typeof reply.headers === "function") {
-      reply.headers(result.headers);
-    } else if (typeof reply.header === "function") {
+    const r = reply as FastifyReplyLike & {
+      headers?: (values: Record<string, string>) => unknown;
+      header?: (name: string, value: string) => unknown;
+    };
+    if (typeof r.headers === "function") {
+      r.headers(result.headers);
+    } else if (typeof r.header === "function") {
       for (const [k, v] of Object.entries(result.headers)) {
-        reply.header(k, v);
+        r.header(k, v);
       }
     }
     return reply.send(result.body);
