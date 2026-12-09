@@ -68,11 +68,77 @@ interface PGLivenProviderDefaults extends PGLivenHttpOptions {
 interface PGLivenContextValue {
   client: PGLivenClient | null;
   defaults: PGLivenProviderDefaults;
-  paused: boolean;
+  /** Registers any active client (including lazy `envelope.url` clients) with provider-level pause/resume. */
+  registerClient: (client: PGLivenClient) => () => void;
 }
 
-const DEFAULT_CONTEXT: PGLivenContextValue = { client: null, defaults: {}, paused: false };
+const NOOP_UNREGISTER = () => {};
+const DEFAULT_CONTEXT: PGLivenContextValue = {
+  client: null,
+  defaults: {},
+  registerClient: () => NOOP_UNREGISTER,
+};
 const PGLivenContext = createContext<PGLivenContextValue>(DEFAULT_CONTEXT);
+
+/**
+ * Tracks all active `PGLivenClient` instances under a `<PGLivenProvider>` (both explicit `url`
+ * clients and lazy `envelope.url` / `wsUrl` clients resolved inside hooks) so declarative
+ * `paused` toggles pause and resume every client without refetching or churning React context.
+ * @internal
+ */
+export function createClientPauseController() {
+  let paused = false;
+  const refCounts = new Map<PGLivenClient, number>();
+  const pausedByController = new WeakSet<PGLivenClient>();
+
+  function applyPause(c: PGLivenClient) {
+    c.pause();
+    pausedByController.add(c);
+  }
+
+  function applyResumeIfOwned(c: PGLivenClient) {
+    if (pausedByController.has(c)) {
+      pausedByController.delete(c);
+      c.resume();
+    }
+  }
+
+  function setPaused(nextPaused: boolean, primaryClient?: PGLivenClient | null) {
+    paused = nextPaused;
+    const targets = new Set<PGLivenClient>(refCounts.keys());
+    if (primaryClient) targets.add(primaryClient);
+    for (const c of targets) {
+      if (paused) {
+        applyPause(c);
+      } else {
+        applyResumeIfOwned(c);
+      }
+    }
+  }
+
+  function registerClient(c: PGLivenClient): () => void {
+    const prev = refCounts.get(c) ?? 0;
+    refCounts.set(c, prev + 1);
+    if (paused) {
+      applyPause(c);
+    } else {
+      applyResumeIfOwned(c);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = refCounts.get(c) ?? 0;
+      if (cur <= 1) {
+        refCounts.delete(c);
+      } else {
+        refCounts.set(c, cur - 1);
+      }
+    };
+  }
+
+  return { setPaused, registerClient };
+}
 
 export interface PGLivenProviderProps extends PGLivenHttpOptions {
   /** Pre-constructed client OR options to create/share a browser `PGLivenClient`. */
@@ -164,6 +230,15 @@ export function PGLivenProvider(props: PGLivenProviderProps) {
     [hasOnRenewError],
   );
 
+  const pauseControllerRef = useRef<ReturnType<typeof createClientPauseController> | null>(null);
+  if (!pauseControllerRef.current) {
+    pauseControllerRef.current = createClientPauseController();
+  }
+  const registerClient = useCallback(
+    (target: PGLivenClient) => pauseControllerRef.current!.registerClient(target),
+    [],
+  );
+
   const contextValue = useMemo<PGLivenContextValue>(() => {
     const defaults: PGLivenProviderDefaults = {
       baseUrl,
@@ -178,11 +253,11 @@ export function PGLivenProvider(props: PGLivenProviderProps) {
       onRenewError: stableOnRenewError,
     };
     if (client) {
-      return { client, defaults, paused };
+      return { client, defaults, registerClient };
     }
     // Never open or cache a global WebSocket client on the Node SSR server!
     if (!isClientRuntime() || !url) {
-      return { client: null, defaults, paused };
+      return { client: null, defaults, registerClient };
     }
     return {
       client: getSharedPGLivenClient({
@@ -190,7 +265,7 @@ export function PGLivenProvider(props: PGLivenProviderProps) {
         ...defaults,
       }),
       defaults,
-      paused,
+      registerClient,
     };
   }, [
     client,
@@ -205,18 +280,13 @@ export function PGLivenProvider(props: PGLivenProviderProps) {
     visibilityPauseMs,
     sharedTab,
     stableOnRenewError,
-    paused,
+    registerClient,
   ]);
 
-  // Keep declarative `paused` synced with the active client (e.g. Expo AppState backgrounding).
+  // Keep declarative `paused` synced with BOTH explicit provider clients and lazy `envelope.url`
+  // clients registered by child hooks (e.g. Expo AppState backgrounding without explicit `url`).
   useEffect(() => {
-    const activeClient = contextValue.client;
-    if (!activeClient) return;
-    if (paused) {
-      activeClient.pause();
-    } else {
-      activeClient.resume();
-    }
+    pauseControllerRef.current!.setPaused(paused, contextValue.client);
   }, [contextValue.client, paused]);
 
   return createElement(PGLivenContext.Provider, { value: contextValue }, children);
@@ -351,7 +421,7 @@ export function useLiveQuery<T = unknown>(
 ): UseLiveQueryResult<T> {
   const ctx = useContext(PGLivenContext);
   const ctxClient = ctx.client;
-  const ctxPaused = ctx.paused;
+  const ctxRegisterClient = ctx.registerClient;
   const ctxDefaultsRef = useRef(ctx.defaults);
   ctxDefaultsRef.current = ctx.defaults;
   const enabled = options?.enabled ?? true;
@@ -549,9 +619,7 @@ export function useLiveQuery<T = unknown>(
         return;
       }
 
-      if (ctxPaused) {
-        targetClient.pause();
-      }
+      const unregisterClient = ctxRegisterClient(targetClient);
 
       const renewFn = renewTokenRef.current
         ? (oldTok: string) => renewTokenRef.current!(oldTok)
@@ -618,6 +686,7 @@ export function useLiveQuery<T = unknown>(
         offData();
         offStatus();
         sub.unsubscribe();
+        unregisterClient();
       };
     }
 
@@ -662,7 +731,7 @@ export function useLiveQuery<T = unknown>(
       abort.abort();
       activeUnsub?.();
     };
-  }, [sourceKey, enabled, explicitClient, initialToken, refetchNonce, ctxPaused]);
+  }, [sourceKey, enabled, explicitClient, initialToken, refetchNonce, ctxRegisterClient]);
 
   const data = useMemo(() => foldOptimisticData(serverData, patches), [serverData, patches]);
 
@@ -702,6 +771,7 @@ export function useLiveTanStackQuery<T = unknown>(
 ): { status: SubscriptionStatus; error: LiveError | undefined } {
   const ctx = useContext(PGLivenContext);
   const ctxClient = ctx.client;
+  const ctxRegisterClient = ctx.registerClient;
   const ctxDefaultsRef = useRef(ctx.defaults);
   ctxDefaultsRef.current = ctx.defaults;
   const [status, setStatus] = useState<SubscriptionStatus>("connecting");
@@ -761,6 +831,8 @@ export function useLiveTanStackQuery<T = unknown>(
     const env = options.envelope;
     if ((options.enabled ?? true) === false || !env || !resolvedClient) return;
 
+    const unregisterClient = ctxRegisterClient(resolvedClient);
+
     const renewFn = renewTokenRef.current
       ? (oldTok: string) => renewTokenRef.current!(oldTok)
       : undefined;
@@ -792,13 +864,14 @@ export function useLiveTanStackQuery<T = unknown>(
       offData();
       offStatus();
       sub.unsubscribe();
+      unregisterClient();
       pendingRowsRef.current = null;
       if (flushTimerRef.current) {
         clearInterval(flushTimerRef.current);
         flushTimerRef.current = null;
       }
     };
-  }, [envelopeToken, options.enabled, resolvedClient, queryKeyHash]);
+  }, [envelopeToken, options.enabled, resolvedClient, queryKeyHash, ctxRegisterClient]);
 
   return { status, error };
 }

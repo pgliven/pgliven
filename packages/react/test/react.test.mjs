@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   PGLivenProvider,
+  createClientPauseController,
   foldOptimisticData,
   useLiveQuery,
   useLiveTanStackQuery,
@@ -45,4 +46,53 @@ test("foldOptimisticData layers pending patches in order and preserves base when
   // Authoritative base array was never mutated
   assert.equal(base.length, 2);
   assert.equal(base[0].done, false);
+});
+
+test("createClientPauseController pauses and resumes lazy envelope clients without stomping manual pauses", () => {
+  const makeFakeClient = () => {
+    const events = [];
+    return {
+      events,
+      pause() {
+        events.push("pause");
+      },
+      resume() {
+        events.push("resume");
+      },
+    };
+  };
+
+  const ctrl = createClientPauseController();
+  const lazyClient = makeFakeClient();
+  const manualClient = makeFakeClient();
+
+  // Provider starts unpaused with no explicit `url` (`primaryClient = null`);
+  // a hook registers a lazy envelope-resolved client.
+  const unreg1 = ctrl.registerClient(lazyClient);
+  const unreg2 = ctrl.registerClient(lazyClient); // second hook sharing same client
+  assert.deepEqual(lazyClient.events, []);
+
+  // Toggling paused -> true pauses the lazy client even though provider has no `url`.
+  ctrl.setPaused(true, null);
+  assert.deepEqual(lazyClient.events, ["pause"]);
+
+  // Unmounting 1 of 2 hooks keeps the shared client tracked.
+  unreg1();
+  ctrl.setPaused(false, null);
+  assert.deepEqual(lazyClient.events, ["pause", "resume"]);
+
+  // Unmounting last hook while paused, then resuming provider before a new hook mounts:
+  ctrl.setPaused(true, null);
+  assert.deepEqual(lazyClient.events, ["pause", "resume", "pause"]);
+  unreg2();
+  ctrl.setPaused(false, null);
+  // Re-registering the same shared client resumes it automatically so it is never stranded.
+  const unreg3 = ctrl.registerClient(lazyClient);
+  assert.deepEqual(lazyClient.events, ["pause", "resume", "pause", "resume"]);
+  unreg3();
+
+  // A client that was NEVER paused by the controller is NOT unexpectedly resumed on register.
+  const unregManual = ctrl.registerClient(manualClient);
+  assert.deepEqual(manualClient.events, []);
+  unregManual();
 });
