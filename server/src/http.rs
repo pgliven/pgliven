@@ -461,10 +461,16 @@ pub fn spawn_ingest_loop(state: Arc<AppState>) {
     tokio::spawn(async move {
         let poke_notify = state.inbox.poke_notifier();
         let poll_dur = Duration::from_millis(state.config.poll_interval_ms.max(50));
+        // One short trailing re-check (15 ms) after any non-empty drain catches concurrent
+        // transactions that skipped `pg_notify` during the 10 ms trigger throttle window
+        // and committed right after the first drain, without adding any idle polling load.
+        let trailing_dur = Duration::from_millis(15).min(poll_dur);
+        let mut trailing_check = false;
 
         loop {
             let subs = state.active_subscriptions.load(Ordering::Acquire);
             let poked = if subs == 0 {
+                trailing_check = false;
                 let _ = state.inbox.maybe_close_gate_if_idle(0).await;
                 // Sleep until either a poke/new-subscription arrives or 1s check for idle cooldown expiry.
                 tokio::select! {
@@ -479,17 +485,19 @@ pub fn spawn_ingest_loop(state: Arc<AppState>) {
                     }
                 }
             } else {
+                let wait_dur = if trailing_check { trailing_dur } else { poll_dur };
                 tokio::select! {
                     _ = poke_notify.notified() => {
                         // Brief 1ms coalesce window for write bursts.
                         tokio::time::sleep(Duration::from_millis(1)).await;
                         true
                     }
-                    _ = tokio::time::sleep(poll_dur) => false,
+                    _ = tokio::time::sleep(wait_dur) => false,
                 }
             };
 
             if state.active_subscriptions.load(Ordering::Acquire) == 0 {
+                trailing_check = false;
                 continue;
             }
 
@@ -501,10 +509,14 @@ pub fn spawn_ingest_loop(state: Arc<AppState>) {
             match drain_outcome {
                 Ok(DrainOutcome::Changes(changes)) => {
                     if !changes.is_empty() {
+                        trailing_check = true;
                         state.engine.notify_changes(changes).await;
+                    } else {
+                        trailing_check = false;
                     }
                 }
                 Ok(DrainOutcome::EpochReset { new_epoch }) => {
+                    trailing_check = false;
                     info!(epoch = %new_epoch, "server-side recovery after UNLOGGED wipe or gate lapse");
                     state.engine.recover_all_after_wipe().await;
                 }
@@ -514,6 +526,7 @@ pub fn spawn_ingest_loop(state: Arc<AppState>) {
                     break;
                 }
                 Err(e) => {
+                    trailing_check = false;
                     warn!(error = %e, "ingest drain failed");
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }

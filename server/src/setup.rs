@@ -11,6 +11,11 @@ use crate::catalog::{CapturedColumn, TableInfo};
 const MAX_CAPTURED_VAL_BYTES: usize = 256;
 /// Advisory lock namespace prefix ("pgln" = 0x70676c6e) combined with relid (or 0 for base schema).
 const PGLIVEN_ADVISORY_LOCK_PREFIX: i64 = 0x7067_6c6e_i64 << 32;
+/// Base of 4 rotating transaction-scoped advisory locks (`base + 0..=3`) used to coalesce
+/// `pg_notify('pgliven_wake', '')` to at most ~1 call per 10 ms under concurrent writes.
+const PGLIVEN_WAKE_LOCK_BASE: i64 = PGLIVEN_ADVISORY_LOCK_PREFIX | 0xFFFF_FFF0_i64;
+/// Minimum interval (ms) between trigger-emitted `pg_notify` wakeups.
+const PGLIVEN_WAKE_THROTTLE_MS: i64 = 10;
 
 #[derive(Debug, Error)]
 pub enum SetupError {
@@ -42,6 +47,13 @@ REVOKE ALL ON SCHEMA {s} FROM PUBLIC;
 -- Plain sequence (compatible with Postgres 14+, non-transactional across MVCC snapshots,
 -- only updated once per lease renewal = negligible WAL).
 CREATE SEQUENCE IF NOT EXISTS {s}.gate
+    START WITH 0
+    MINVALUE 0
+    NO MAXVALUE;
+
+-- Plain sequence storing the last pg_notify wake timestamp (ms since Unix epoch) so high-concurrency
+-- writers coalesce wakeups to at most ~1 per 10 ms instead of serializing on Postgres's NotifyQueueLock.
+CREATE SEQUENCE IF NOT EXISTS {s}.wake_ts
     START WITH 0
     MINVALUE 0
     NO MAXVALUE;
@@ -92,7 +104,7 @@ pub fn runtime_role_grants_sql(runtime_role: &str, tables: &[TableInfo]) -> Stri
         r#"
 GRANT USAGE ON SCHEMA {s} TO {role};
 GRANT SELECT, INSERT, UPDATE, DELETE ON {s}.changes, {s}.state, {s}.revocations, {s}.trigger_meta TO {role};
-GRANT USAGE, SELECT, UPDATE ON SEQUENCE {s}.gate TO {role};
+GRANT USAGE, SELECT, UPDATE ON SEQUENCE {s}.gate, {s}.wake_ts TO {role};
 "#
     );
     for t in tables {
@@ -120,7 +132,7 @@ pub fn table_fn_slug(table: &TableInfo) -> String {
 /// when triggers are already up to date.
 pub fn table_trigger_hash(table: &TableInfo, bulk_threshold: usize) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"pgliven-trg-v4:");
+    hasher.update(b"pgliven-trg-v5:");
     hasher.update(table.schema.as_bytes());
     hasher.update(b".");
     hasher.update(table.name.as_bytes());
@@ -160,6 +172,21 @@ fn col_to_canonical_text_expr(col: &CapturedColumn) -> String {
 pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> String {
     let s = brand::SCHEMA_NAME;
     let slug = table_fn_slug(table);
+    let wake_lock_base = PGLIVEN_WAKE_LOCK_BASE;
+    let wake_throttle_ms = PGLIVEN_WAKE_THROTTLE_MS;
+    // Coalesce `pg_notify` to at most ~1 call per `PGLIVEN_WAKE_THROTTLE_MS` across all writers
+    // so concurrent transactions don't serialize on Postgres's global `NotifyQueueLock`.
+    // Uses 4 rotating `xact` advisory locks (auto-released on commit/rollback/cancel, immune to
+    // long-running transaction stalls because the slot advances every 10 ms).
+    let throttled_wake_sql = format!(
+        "IF _now_ms - (SELECT last_value FROM {s}.wake_ts) >= {wake_throttle_ms} \
+         AND pg_catalog.pg_try_advisory_xact_lock({wake_lock_base} + ((_now_ms / {wake_throttle_ms}) & 3)) THEN \
+         IF _now_ms - (SELECT last_value FROM {s}.wake_ts) >= {wake_throttle_ms} THEN \
+         PERFORM pg_catalog.setval('{s}.wake_ts', _now_ms, true); \
+         PERFORM pg_catalog.pg_notify('{s}_wake', ''); \
+         END IF; \
+         END IF;"
+    );
 
     let build_body = |sources: &[&str]| -> String {
         let empty_check = if sources.len() == 1 {
@@ -177,13 +204,16 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         if table.captured_cols.is_empty() {
             return format!(
                 r#"
+    DECLARE
+        _now_ms pg_catalog.int8;
     BEGIN
-        IF (SELECT last_value FROM {s}.gate) < pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()))::pg_catalog.int8 THEN
+        _now_ms := pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) * 1000)::pg_catalog.int8;
+        IF (SELECT last_value FROM {s}.gate) < (_now_ms / 1000) THEN
             RETURN NULL;
         END IF;
         {empty_check}
         INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
-        PERFORM pg_catalog.pg_notify('{s}_wake', '');
+        {throttled_wake_sql}
         RETURN NULL;
     END;
 "#
@@ -285,9 +315,11 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         _vals pg_catalog.text[];
         _cnt pg_catalog.int8;
         _rc pg_catalog.int8;
+        _now_ms pg_catalog.int8;
         _is_bulk pg_catalog.bool := FALSE;
     BEGIN
-        IF (SELECT last_value FROM {s}.gate) < pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()))::pg_catalog.int8 THEN
+        _now_ms := pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) * 1000)::pg_catalog.int8;
+        IF (SELECT last_value FROM {s}.gate) < (_now_ms / 1000) THEN
             RETURN NULL;
         END IF;
         {count_check_sql}
@@ -296,7 +328,7 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         END IF;
         IF _rc > {bulk_threshold} THEN
             INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
-            PERFORM pg_catalog.pg_notify('{s}_wake', '');
+            {throttled_wake_sql}
             RETURN NULL;
         END IF;
 
@@ -318,7 +350,7 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         ELSE
             INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
         END IF;
-        PERFORM pg_catalog.pg_notify('{s}_wake', '');
+        {throttled_wake_sql}
         RETURN NULL;
     END;
 "#,
@@ -366,12 +398,15 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, {s}, pg_temp
 AS $pgliven_fn$
+DECLARE
+    _now_ms pg_catalog.int8;
 BEGIN
-    IF (SELECT last_value FROM {s}.gate) < pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()))::pg_catalog.int8 THEN
+    _now_ms := pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) * 1000)::pg_catalog.int8;
+    IF (SELECT last_value FROM {s}.gate) < (_now_ms / 1000) THEN
         RETURN NULL;
     END IF;
     INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
-    PERFORM pg_catalog.pg_notify('{s}_wake', '');
+    {throttled_wake_sql}
     RETURN NULL;
 END;
 $pgliven_fn$;
@@ -797,4 +832,36 @@ fn quote_ident(s: &str) -> String {
 
 fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_schema_and_triggers_coalesce_pg_notify() {
+        let base = base_schema_sql();
+        assert!(base.contains("CREATE SEQUENCE IF NOT EXISTS pgliven.wake_ts"));
+
+        let grants = runtime_role_grants_sql("pgliven_runtime", &[]);
+        assert!(grants.contains("pgliven.wake_ts"));
+
+        let table = TableInfo {
+            relid: 12345,
+            schema: "public".into(),
+            name: "tasks".into(),
+            relkind: "r".into(),
+            pk_cols: vec!["id".into()],
+            captured_cols: vec![CapturedColumn {
+                name: "org_id".into(),
+                pg_type: "text".into(),
+                type_oid: 25,
+            }],
+        };
+        let fn_sql = table_trigger_functions_sql(&table, 500);
+        assert!(fn_sql.contains("pgliven.wake_ts"));
+        assert!(fn_sql.contains("pg_try_advisory_xact_lock"));
+        assert!(fn_sql.contains("pg_catalog.setval('pgliven.wake_ts'"));
+        assert!(fn_sql.contains("pg_catalog.pg_notify('pgliven_wake', '')"));
+    }
 }
