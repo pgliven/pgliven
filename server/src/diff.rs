@@ -103,7 +103,7 @@ pub fn build_diff_event(
         }
     }
 
-    if new_rows.len() >= 10 && ops.len() > new_rows.len() / 2 {
+    if ops.len() >= 10 && ops.len() > new_rows.len() / 2 {
         return QueryEvent::Snapshot {
             version,
             rows: new_rows.to_vec(),

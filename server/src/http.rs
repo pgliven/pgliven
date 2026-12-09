@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use axum::{
     Json, Router,
     extract::{
-        ConnectInfo, State,
+        State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
@@ -16,7 +16,6 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +38,8 @@ const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Idle timeout for sockets that never respond to pings or send traffic.
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Timeout for empty sockets with zero active/in-flight subscriptions (never affects subscribed users).
+const WS_EMPTY_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Peer socket address extractor compatible with `NoDelayListener`.
 #[derive(Debug, Clone, Copy)]
@@ -159,7 +160,6 @@ pub struct AppState {
     /// arriving during this window get confirmed after the barrier!).
     gate_confirming: AtomicBool,
     listener_wake: Notify,
-    sockets_per_ip: DashMap<String, usize>,
     control_tx: broadcast::Sender<ControlSignal>,
 }
 
@@ -201,37 +201,12 @@ impl AppState {
             active_subscriptions: AtomicUsize::new(0),
             gate_confirming: AtomicBool::new(false),
             listener_wake: Notify::new(),
-            sockets_per_ip: DashMap::new(),
             control_tx,
         })
     }
 
     pub fn signal_lost_leadership(&self) {
         let _ = self.control_tx.send(ControlSignal::LostLeadership);
-    }
-
-    fn decrement_ip(&self, ip: &str) {
-        let should_prune = if let Some(mut cnt) = self.sockets_per_ip.get_mut(ip) {
-            *cnt = cnt.saturating_sub(1);
-            *cnt == 0
-        } else {
-            false
-        };
-        if should_prune {
-            self.sockets_per_ip.remove_if(ip, |_, v| *v == 0);
-        }
-    }
-}
-
-/// RAII guard so `sockets_per_ip` is ALWAYS decremented even on failed WS upgrade or panic!
-struct IpSocketGuard {
-    state: Arc<AppState>,
-    ip: String,
-}
-
-impl Drop for IpSocketGuard {
-    fn drop(&mut self) {
-        self.state.decrement_ip(&self.ip);
     }
 }
 
@@ -685,7 +660,6 @@ async fn revoke_handler(
 
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
-    ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
     State(boot): State<Arc<BootHandle>>,
 ) -> impl IntoResponse {
     let Some(state) = boot.ready_state() else {
@@ -703,23 +677,9 @@ async fn ws_upgrade_handler(
             .into_response();
     }
 
-    let ip = addr.ip().to_string();
-    {
-        let mut entry = state.sockets_per_ip.entry(ip.clone()).or_insert(0);
-        if *entry >= state.config.max_sockets_per_ip {
-            return (StatusCode::TOO_MANY_REQUESTS, "max sockets per IP exceeded").into_response();
-        }
-        *entry += 1;
-    }
-
-    let ip_guard = IpSocketGuard {
-        state: Arc::clone(&state),
-        ip,
-    };
-
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, ip_guard))
+        .on_upgrade(move |socket| handle_socket(socket, state))
         .into_response()
 }
 
@@ -758,7 +718,32 @@ fn sanitize_subscribe_error(err: &EngineError, dev_mode: bool) -> (&'static str,
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSocketGuard) {
+struct SubOutcome {
+    sub_id: String,
+    seq: u64,
+    tags: Vec<String>,
+    effective_iat: i64,
+    exp: i64,
+    opened_gate: bool,
+    result: Result<SubscribeResponse, EngineError>,
+}
+
+async fn release_reserved_sub(state: &AppState, resp: Option<SubscribeResponse>) {
+    if let Some(r) = resp {
+        let query_id = match r {
+            SubscribeResponse::UpToDate { query_id, .. }
+            | SubscribeResponse::Snapshot { query_id, .. } => query_id,
+        };
+        state.engine.unsubscribe(&query_id);
+    }
+    let rem = state
+        .active_subscriptions
+        .fetch_sub(1, Ordering::AcqRel)
+        .saturating_sub(1);
+    let _ = state.inbox.set_active_subscribers(rem).await;
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     state.active_sockets.fetch_add(1, Ordering::AcqRel);
 
     let (mut ws_sink, mut ws_stream) = socket.split();
@@ -766,6 +751,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(128);
     // Signaled by any forwarder when the bounded outbound queue overflows -> close slow socket cleanly!
     let (slow_tx, mut slow_rx) = mpsc::channel::<()>(1);
+    // Non-blocking subscribe completions (bounded by `max_subs_per_socket` via `in_flight_count`).
+    let (sub_done_tx, mut sub_done_rx) = mpsc::unbounded_channel::<SubOutcome>();
 
     // Send hello frame immediately.
     let hello = serde_json::to_string(&ServerMsg::Hello {
@@ -783,6 +770,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
     });
 
     let mut subs: HashMap<String, ActiveSub> = HashMap::new();
+    let mut in_flight_gen: HashMap<String, u64> = HashMap::new();
+    let mut in_flight_count: usize = 0;
+    let mut next_sub_gen: u64 = 0;
+    let mut zero_sub_since: Option<Instant> = Some(Instant::now());
+
     let mut control_rx = state.control_tx.subscribe();
     let mut expiry_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(5),
@@ -806,6 +798,116 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
                 })));
                 break;
             }
+            Some(outcome) = sub_done_rx.recv() => {
+                in_flight_count = in_flight_count.saturating_sub(1);
+                let is_current = in_flight_gen.get(&outcome.sub_id) == Some(&outcome.seq);
+                if is_current {
+                    in_flight_gen.remove(&outcome.sub_id);
+                }
+
+                if !is_current {
+                    release_reserved_sub(&state, outcome.result.ok()).await;
+                } else {
+                    match outcome.result {
+                        Ok(resp) => {
+                            let now = Utc::now().timestamp();
+                            if state.revocations.is_revoked(&outcome.tags, outcome.effective_iat) {
+                                release_reserved_sub(&state, Some(resp)).await;
+                                send_json(
+                                    &out_tx,
+                                    &ServerMsg::Error {
+                                        sub_id: Some(outcome.sub_id),
+                                        code: "REVOKED".into(),
+                                        message: "subscription has been revoked".into(),
+                                    },
+                                );
+                            } else if outcome.exp <= now {
+                                release_reserved_sub(&state, Some(resp)).await;
+                                send_json(
+                                    &out_tx,
+                                    &ServerMsg::Error {
+                                        sub_id: Some(outcome.sub_id),
+                                        code: "EXPIRED".into(),
+                                        message: "ticket expired; renew before expiry".into(),
+                                    },
+                                );
+                            } else if !state.inbox.is_leader() {
+                                release_reserved_sub(&state, Some(resp)).await;
+                            } else {
+                                let (query_id, init_version, rx) = match resp {
+                                    SubscribeResponse::UpToDate {
+                                        query_id,
+                                        version,
+                                        rx,
+                                    } => {
+                                        send_json(
+                                            &out_tx,
+                                            &ServerMsg::Subscribed {
+                                                sub_id: outcome.sub_id.clone(),
+                                                version,
+                                            },
+                                        );
+                                        (query_id, version, rx)
+                                    }
+                                    SubscribeResponse::Snapshot {
+                                        query_id,
+                                        version,
+                                        rows,
+                                        rx,
+                                    } => {
+                                        send_json(
+                                            &out_tx,
+                                            &ServerMsg::Snapshot {
+                                                sub_id: outcome.sub_id.clone(),
+                                                version,
+                                                rows,
+                                            },
+                                        );
+                                        (query_id, version, rx)
+                                    }
+                                };
+                                if outcome.opened_gate || state.gate_confirming.load(Ordering::Acquire) {
+                                    spawn_gate_barrier_for_state(Arc::clone(&state), &query_id);
+                                }
+                                let task = spawn_forwarder(
+                                    outcome.sub_id.clone(),
+                                    init_version,
+                                    rx,
+                                    out_tx.clone(),
+                                    slow_tx.clone(),
+                                );
+                                subs.insert(
+                                    outcome.sub_id,
+                                    ActiveSub {
+                                        query_id,
+                                        tags: outcome.tags,
+                                        iat: outcome.effective_iat,
+                                        exp: outcome.exp,
+                                        task,
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, sub_id = %outcome.sub_id, "subscribe failed");
+                            release_reserved_sub(&state, None).await;
+                            let (code, message) = sanitize_subscribe_error(&e, state.config.dev_mode);
+                            send_json(
+                                &out_tx,
+                                &ServerMsg::Error {
+                                    sub_id: Some(outcome.sub_id),
+                                    code: code.into(),
+                                    message,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                if subs.is_empty() && in_flight_count == 0 {
+                    zero_sub_since.get_or_insert_with(Instant::now);
+                }
+            }
             incoming = ws_stream.next() => {
                 let Some(Ok(msg)) = incoming else {
                     break;
@@ -820,11 +922,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
                                 version,
                                 fresh,
                             }) => {
-                                handle_subscribe(
+                                start_subscribe(
                                     &state,
                                     &mut subs,
+                                    &mut in_flight_gen,
+                                    &mut in_flight_count,
+                                    &mut next_sub_gen,
+                                    &mut zero_sub_since,
                                     &out_tx,
-                                    &slow_tx,
+                                    &sub_done_tx,
                                     SubscribeRequest {
                                         sub_id,
                                         token,
@@ -838,7 +944,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
                                 handle_renew(&state, &mut subs, &out_tx, sub_id, token).await;
                             }
                             Ok(ClientMsg::Unsubscribe { sub_id }) => {
+                                in_flight_gen.remove(&sub_id);
                                 remove_active_sub(&state, &mut subs, &sub_id).await;
+                                if subs.is_empty() && in_flight_count == 0 {
+                                    zero_sub_since.get_or_insert_with(Instant::now);
+                                }
                             }
                             Err(_) => {
                                 send_json(
@@ -912,6 +1022,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
                         });
                     }
                 }
+                if subs.is_empty() && in_flight_count == 0 {
+                    let since = *zero_sub_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= WS_EMPTY_SOCKET_TIMEOUT {
+                        debug!("closing empty unauthenticated WebSocket connection");
+                        let _ = out_tx.try_send(Message::Close(Some(CloseFrame {
+                            code: 1008,
+                            reason: "no active subscription; reconnect when subscribing".into(),
+                        })));
+                        break;
+                    }
+                } else {
+                    zero_sub_since = None;
+                }
             }
             _ = ping_tick.tick() => {
                 if last_client_activity.elapsed() >= WS_IDLE_TIMEOUT {
@@ -927,7 +1050,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, _ip_guard: IpSoc
         }
     }
 
-    // Cleanup all subscriptions and decrement counters.
+    // Close and drain `sub_done_rx` so already-completed tasks clean up immediately and any
+    // still-running spawned tasks hit `send().is_err()` and self-clean with 0ms teardown delay!
+    sub_done_rx.close();
+    while let Ok(outcome) = sub_done_rx.try_recv() {
+        release_reserved_sub(&state, outcome.result.ok()).await;
+    }
+
+    // Cleanup all active subscriptions and decrement counters.
     let sub_count = subs.len();
     for (_, sub) in subs {
         sub.task.abort();
@@ -953,11 +1083,16 @@ struct SubscribeRequest {
     fresh: bool,
 }
 
-async fn handle_subscribe(
+#[allow(clippy::too_many_arguments)]
+async fn start_subscribe(
     state: &Arc<AppState>,
     subs: &mut HashMap<String, ActiveSub>,
+    in_flight_gen: &mut HashMap<String, u64>,
+    in_flight_count: &mut usize,
+    next_sub_gen: &mut u64,
+    zero_sub_since: &mut Option<Instant>,
     out_tx: &mpsc::Sender<Message>,
-    slow_tx: &mpsc::Sender<()>,
+    sub_done_tx: &mpsc::UnboundedSender<SubOutcome>,
     req: SubscribeRequest,
 ) {
     let SubscribeRequest {
@@ -966,7 +1101,8 @@ async fn handle_subscribe(
         version,
         fresh,
     } = req;
-    if subs.len() >= state.config.max_subs_per_socket && !subs.contains_key(&sub_id) {
+    if subs.len() + *in_flight_count >= state.config.max_subs_per_socket && !subs.contains_key(&sub_id)
+    {
         send_json(
             out_tx,
             &ServerMsg::Error {
@@ -1011,103 +1147,55 @@ async fn handle_subscribe(
         return;
     }
 
-    let replaced_existing = if let Some(old) = subs.remove(&sub_id) {
+    // Reserve the new active_subscriptions slot BEFORE dropping any replaced sub so
+    // `active_subscriptions` never transiently flaps `1 -> 0 -> 1` and trips the idle gate!
+    let mut subs_after = state.active_subscriptions.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(old) = subs.remove(&sub_id) {
         old.task.abort();
         state.engine.unsubscribe(&old.query_id);
-        true
-    } else {
-        false
-    };
-
-    // Open Postgres gate BEFORE initial SELECT on 0 -> 1 authenticated subscription.
-    let subs_after = if replaced_existing {
-        state.active_subscriptions.load(Ordering::Acquire)
-    } else {
-        state.active_subscriptions.fetch_add(1, Ordering::AcqRel) + 1
-    };
+        subs_after = state
+            .active_subscriptions
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+    }
     if subs_after > 0 {
         state.listener_wake.notify_one();
     }
-    let opened_gate = state
-        .inbox
-        .set_active_subscribers(subs_after)
-        .await
-        .unwrap_or(false);
-    if opened_gate {
-        debug!("0 -> 1 authenticated subscription opened gate");
-        state.gate_confirming.store(true, Ordering::Release);
-        state.inbox.poke();
-    }
 
-    match state.engine.subscribe(&ticket, version, fresh).await {
-        Ok(resp) => {
-            let (query_id, rx) = match resp {
-                SubscribeResponse::UpToDate {
-                    query_id,
-                    version,
-                    rx,
-                } => {
-                    send_json(
-                        out_tx,
-                        &ServerMsg::Subscribed {
-                            sub_id: sub_id.clone(),
-                            version,
-                        },
-                    );
-                    (query_id, rx)
-                }
-                SubscribeResponse::Snapshot {
-                    query_id,
-                    version,
-                    rows,
-                    rx,
-                } => {
-                    send_json(
-                        out_tx,
-                        &ServerMsg::Snapshot {
-                            sub_id: sub_id.clone(),
-                            version,
-                            rows,
-                        },
-                    );
-                    (query_id, rx)
-                }
-            };
-            if opened_gate || state.gate_confirming.load(Ordering::Acquire) {
-                spawn_gate_barrier_for_state(Arc::clone(state), &query_id);
-            }
-            let task = spawn_forwarder(sub_id.clone(), rx, out_tx.clone(), slow_tx.clone());
-            subs.insert(
-                sub_id,
-                ActiveSub {
-                    query_id,
-                    tags: ticket.tags,
-                    iat: effective_iat,
-                    exp: ticket.exp,
-                    task,
-                },
-            );
+    *next_sub_gen += 1;
+    let seq = *next_sub_gen;
+    *in_flight_count += 1;
+    in_flight_gen.insert(sub_id.clone(), seq);
+    *zero_sub_since = None;
+
+    let task_state = Arc::clone(state);
+    let done_tx = sub_done_tx.clone();
+    tokio::spawn(async move {
+        let opened_gate = task_state
+            .inbox
+            .set_active_subscribers(subs_after)
+            .await
+            .unwrap_or(false);
+        if opened_gate {
+            debug!("0 -> 1 authenticated subscription opened gate");
+            task_state.gate_confirming.store(true, Ordering::Release);
+            task_state.inbox.poke();
         }
-        Err(e) => {
-            warn!(error = %e, sub_id = %sub_id, "subscribe failed");
-            if !replaced_existing {
-                let rem = state
-                    .active_subscriptions
-                    .fetch_sub(1, Ordering::AcqRel)
-                    .saturating_sub(1);
-                let _ = state.inbox.set_active_subscribers(rem).await;
-            }
-            let (code, message) = sanitize_subscribe_error(&e, state.config.dev_mode);
-            send_json(
-                out_tx,
-                &ServerMsg::Error {
-                    sub_id: Some(sub_id),
-                    code: code.into(),
-                    message,
-                },
-            );
+        let result = task_state.engine.subscribe(&ticket, version, fresh).await;
+        let outcome = SubOutcome {
+            sub_id,
+            seq,
+            tags: ticket.tags,
+            effective_iat,
+            exp: ticket.exp,
+            opened_gate,
+            result,
+        };
+        if let Err(send_err) = done_tx.send(outcome) {
+            // Socket already closed while subscribe was in flight -> self-clean immediately!
+            release_reserved_sub(&task_state, send_err.0.result.ok()).await;
         }
-    }
+    });
 }
 
 async fn handle_renew(
@@ -1238,6 +1326,7 @@ async fn evict_revoked_subs(
 
 fn spawn_forwarder(
     sub_id: String,
+    mut last_version: u64,
     mut rx: broadcast::Receiver<Arc<EncodedQueryEvent>>,
     out_tx: mpsc::Sender<Message>,
     slow_tx: mpsc::Sender<()>,
@@ -1248,6 +1337,12 @@ fn spawn_forwarder(
         loop {
             match rx.recv().await {
                 Ok(encoded) => {
+                    if let Some(v) = encoded.version {
+                        if v <= last_version {
+                            continue;
+                        }
+                        last_version = v;
+                    }
                     let frame = encoded.format_for_sub(&sub_id_json);
                     if out_tx.try_send(Message::Text(frame.into())).is_err() {
                         let _ = slow_tx.try_send(());

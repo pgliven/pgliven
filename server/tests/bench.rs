@@ -56,7 +56,6 @@ fn bench_config(url: String, tables: Vec<String>) -> Arc<Config> {
         max_query_rows_hard_limit: 100_000,
         max_concurrent_queries: 32,
         statement_timeout_ms: 5_000,
-        max_sockets_per_ip: 500,
         max_subs_per_socket: 64,
         bulk_distinct_key_threshold: 500,
     })

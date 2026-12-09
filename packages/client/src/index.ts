@@ -10,6 +10,13 @@ import {
   type WireLiveQueryEnvelope,
 } from "@pgliven/core";
 import {
+  executePGLivenFetch,
+  PGLivenHttpError,
+  resolveHttpUrl,
+  type HeadersProvider,
+  type PGLivenHttpOptions,
+} from "./http-transport.js";
+import {
   detectBrowserTabBridge,
   makeRemoteSubId,
   parseRemoteSubId,
@@ -25,6 +32,13 @@ export type {
   PatchOp,
   WireLiveQueryEnvelope,
 } from "@pgliven/core";
+export {
+  executePGLivenFetch,
+  PGLivenHttpError,
+  resolveHttpUrl,
+  type HeadersProvider,
+  type PGLivenHttpOptions,
+} from "./http-transport.js";
 export type { BroadcastChannelLike, LockManagerLike } from "./tab-bridge.js";
 
 export type RenewTokenResult = string | { liveToken: string; expiresAt?: number };
@@ -41,9 +55,11 @@ export type SubscriptionStatus =
 export interface LiveError {
   code: string;
   message: string;
+  /** HTTP status code when the error originated from a fetch or token renewal (e.g. 401, 403). */
+  status?: number;
 }
 
-export interface PGLivenClientOptions {
+export interface PGLivenClientOptions extends PGLivenHttpOptions {
   /** PGLiven WebSocket URL (e.g. `"ws://localhost:4400/ws"` or `"https://live.example.com"`). */
   url: string;
   /**
@@ -69,12 +85,20 @@ export interface PGLivenClientOptions {
    * `WebSocket` constructor is provided unless explicitly set to `true`).
    */
   sharedTab?: boolean;
+  /** Optional callback invoked when ticket renewal fails (especially on HTTP 401/403). */
+  onRenewError?: (error: PGLivenHttpError | Error) => void;
   /** Optional WebSocket constructor override (defaults to `globalThis.WebSocket`). */
   WebSocket?: typeof globalThis.WebSocket;
   /** Optional `BroadcastChannel` override (mainly for testing multi-tab sharing). */
   BroadcastChannel?: new (name: string) => BroadcastChannelLike;
   /** Optional Web Locks override (mainly for testing multi-tab sharing). */
   locks?: LockManagerLike;
+}
+
+export interface PGLivenClientConfigurePatch extends PGLivenHttpOptions {
+  renewUrl?: string;
+  renewToken?: RenewTokenFn;
+  onRenewError?: (error: PGLivenHttpError | Error) => void;
 }
 
 export interface SubscribeOptions {
@@ -115,34 +139,41 @@ interface InternalSub<T = unknown> {
   onExpired?: () => void;
   renewTimer?: ReturnType<typeof setTimeout>;
   renewInFlight: boolean;
+  expiredWhileRenewing: boolean;
   renewFailures: number;
 }
 
 export function normalizeWsUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, "");
-  let wsUrl = trimmed;
-  if (wsUrl.startsWith("https://")) {
-    wsUrl = `wss://${wsUrl.slice("https://".length)}`;
-  } else if (wsUrl.startsWith("http://")) {
-    wsUrl = `ws://${wsUrl.slice("http://".length)}`;
+  let trimmed = rawUrl.trim();
+  // Resolve relative `/ws` paths against `window.location` in browsers.
+  if (trimmed.startsWith("/") && typeof window !== "undefined" && window.location?.host) {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    trimmed = `${proto}//${window.location.host}${trimmed}`;
   }
-  if (!wsUrl.endsWith("/ws")) {
-    wsUrl = `${wsUrl}/ws`;
+  const qIdx = trimmed.indexOf("?");
+  const query = qIdx >= 0 ? trimmed.slice(qIdx) : "";
+  let base = (qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed).replace(/\/+$/, "");
+  if (base.startsWith("https://")) {
+    base = `wss://${base.slice("https://".length)}`;
+  } else if (base.startsWith("http://")) {
+    base = `ws://${base.slice("http://".length)}`;
   }
-  return wsUrl;
+  if (!base.endsWith("/ws")) {
+    base = `${base}/ws`;
+  }
+  return `${base}${query}`;
 }
 
-function createUrlRenewer(renewUrl: string): RenewTokenFn {
+function createUrlRenewer(
+  renewUrl: string,
+  getHttpOptions: () => PGLivenHttpOptions,
+): RenewTokenFn {
   return async (oldToken: string) => {
-    const res = await fetch(renewUrl, {
+    const res = await executePGLivenFetch(renewUrl, getHttpOptions(), {
       method: "POST",
-      credentials: "same-origin",
-      headers: { "content-type": "application/json" },
+      defaultContentType: "application/json",
       body: JSON.stringify({ token: oldToken }),
     });
-    if (!res.ok) {
-      throw new Error(`Ticket renewal failed (${res.status})`);
-    }
     const body = (await res.json()) as {
       liveToken?: string;
       token?: string;
@@ -196,7 +227,9 @@ function randomTabId(): string {
 export class PGLivenClient {
   readonly wsUrl: string;
   private readonly wsCtor: typeof globalThis.WebSocket;
+  private httpOptions: PGLivenHttpOptions;
   private defaultRenewToken?: RenewTokenFn;
+  private onRenewError?: (error: PGLivenHttpError | Error) => void;
   private readonly fallbackRenewIntervalMs: number;
   private readonly visibilityPauseMs: number;
   private readonly closeLingerMs: number;
@@ -211,8 +244,10 @@ export class PGLivenClient {
   private visibilityTimer: ReturnType<typeof setTimeout> | null = null;
   private closeLingerTimer: ReturnType<typeof setTimeout> | null = null;
   private pausedForVisibility = false;
+  private pausedManually = false;
   private closedPermanently = false;
   private visibilityHandler: (() => void) | null = null;
+  private onlineHandler: (() => void) | null = null;
 
   // Multi-tab WebSocket sharing (BroadcastChannel + Web Locks leader election)
   private readonly tabId = randomTabId();
@@ -223,7 +258,8 @@ export class PGLivenClient {
   private pageHideHandler: (() => void) | null = null;
   private releaseTabLock: (() => void) | null = null;
   private remoteSubs = new Map<string, RemoteSub>();
-  private followerLastSeen = new Map<string, number>();
+  private pingSeq = 0;
+  private followerLastPingSeq = new Map<string, number>();
   private followerPingTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: PGLivenClientOptions) {
@@ -232,8 +268,16 @@ export class PGLivenClient {
     if (!this.wsCtor) {
       throw new Error("WebSocket is not available in this runtime; pass options.WebSocket");
     }
+    this.httpOptions = {
+      baseUrl: options.baseUrl,
+      headers: options.headers,
+      credentials: options.credentials,
+      fetch: options.fetch,
+    };
+    this.onRenewError = options.onRenewError;
     this.defaultRenewToken =
-      options.renewToken ?? (options.renewUrl ? createUrlRenewer(options.renewUrl) : undefined);
+      options.renewToken ??
+      (options.renewUrl ? createUrlRenewer(options.renewUrl, () => this.httpOptions) : undefined);
     this.fallbackRenewIntervalMs = options.renewIntervalMs ?? 10 * 60 * 1000;
     this.visibilityPauseMs = options.visibilityPauseMs ?? 60_000;
     this.closeLingerMs = options.closeLingerMs ?? 150;
@@ -254,9 +298,80 @@ export class PGLivenClient {
     return this.tabRole;
   }
 
+  /** Updates HTTP transport / renewal configuration dynamically (takes effect for existing subs). */
+  configure(patch: PGLivenClientConfigurePatch): void {
+    if ("baseUrl" in patch) this.httpOptions.baseUrl = patch.baseUrl;
+    if ("headers" in patch) this.httpOptions.headers = patch.headers;
+    if ("credentials" in patch) this.httpOptions.credentials = patch.credentials;
+    if ("fetch" in patch) this.httpOptions.fetch = patch.fetch;
+    if ("onRenewError" in patch) this.onRenewError = patch.onRenewError;
+
+    if ("renewToken" in patch || "renewUrl" in patch) {
+      const hadDefault = Boolean(this.defaultRenewToken);
+      this.defaultRenewToken =
+        patch.renewToken ??
+        (patch.renewUrl ? createUrlRenewer(patch.renewUrl, () => this.httpOptions) : undefined);
+      if (!hadDefault && this.defaultRenewToken && !this.isPaused()) {
+        for (const sub of this.subs.values()) {
+          if (!sub.renewTimer && !sub.renewInFlight) {
+            this.scheduleRenewal(sub);
+          }
+        }
+      }
+    }
+  }
+
   /** Allows updating default renewal strategy on a shared client cleanly. */
   setDefaultRenewToken(fn: RenewTokenFn | undefined): void {
-    this.defaultRenewToken = fn;
+    this.configure({ renewToken: fn });
+  }
+
+  /** Pauses live subscriptions & renewal timers (e.g. Expo/React Native `AppState` background). */
+  pause(): void {
+    if (this.pausedManually || this.closedPermanently) return;
+    const wasPaused = this.isPaused();
+    this.pausedManually = true;
+    if (!wasPaused) {
+      this.enterPausedState("client paused");
+    }
+  }
+
+  /** Resumes live subscriptions after `pause()` (proactively renews expired tickets). */
+  resume(): void {
+    if (!this.pausedManually || this.closedPermanently) return;
+    this.pausedManually = false;
+    if (!this.isPaused()) {
+      this.exitPausedState();
+    }
+  }
+
+  /** Drops all active subscriptions and closes the socket without permanently killing the client (safe for logout/account switch). */
+  reset(): void {
+    if (this.closedPermanently) return;
+    this.clearReconnectTimer();
+    this.clearCloseLinger();
+    for (const sub of this.subs.values()) {
+      if (sub.renewTimer) clearTimeout(sub.renewTimer);
+      this.send({ type: "unsubscribe", subId: sub.subId });
+    }
+    this.subs.clear();
+    if (this.tabRole !== "follower" && this.remoteSubs.size === 0 && this.ws) {
+      try {
+        this.ws.close(1000, "client reset");
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+      this.receivedHello = false;
+    }
+  }
+
+  private isPaused(): boolean {
+    return this.pausedForVisibility || this.pausedManually;
+  }
+
+  private resolveRenewer(sub: InternalSub<unknown>): RenewTokenFn | undefined {
+    return sub.renewToken ?? this.defaultRenewToken;
   }
 
   subscribe<T = unknown>(
@@ -282,20 +397,20 @@ export class PGLivenClient {
       version: undefined,
       hasAppliedLiveState: false,
       forceFresh: false,
-      status: "connecting",
+      status: this.isPaused() ? "paused" : "connecting",
       error: undefined,
       dataListeners: new Set(),
       statusListeners: new Set(),
-      renewToken: options?.renewToken ?? this.defaultRenewToken,
+      renewToken: options?.renewToken,
       onExpired: options?.onExpired,
       renewInFlight: false,
+      expiredWhileRenewing: false,
       renewFailures: 0,
     };
 
     this.subs.set(subId, sub as InternalSub<unknown>);
-    this.scheduleRenewal(sub as InternalSub<unknown>);
-
-    if (!this.pausedForVisibility) {
+    if (!this.isPaused()) {
+      this.scheduleRenewal(sub as InternalSub<unknown>);
       if (this.tabRole === "follower") {
         this.sendSubscribe(sub as InternalSub<unknown>);
       } else if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
@@ -358,7 +473,7 @@ export class PGLivenClient {
   }
 
   private totalActiveSubs(): number {
-    const localActive = this.pausedForVisibility ? 0 : this.subs.size;
+    const localActive = this.isPaused() ? 0 : this.subs.size;
     return localActive + this.remoteSubs.size;
   }
 
@@ -436,7 +551,7 @@ export class PGLivenClient {
         return;
       }
 
-      if (!this.pausedForVisibility) {
+      if (!this.isPaused()) {
         for (const sub of this.subs.values()) {
           if (sub.status !== "revoked") {
             this.setStatus(sub, "reconnecting");
@@ -462,7 +577,7 @@ export class PGLivenClient {
       this.receivedHello = true;
       const serverChanged = this.bootId !== null && this.bootId !== msg.bootId;
       this.bootId = msg.bootId;
-      if (!this.pausedForVisibility) {
+      if (!this.isPaused()) {
         for (const sub of this.subs.values()) {
           if (serverChanged) {
             sub.version = undefined;
@@ -514,6 +629,9 @@ export class PGLivenClient {
         break;
       }
       case "snapshot": {
+        if (sub.version !== undefined && msg.version < sub.version) {
+          break;
+        }
         this.reconnectAttempts = 0;
         sub.version = msg.version;
         sub.hasAppliedLiveState = true;
@@ -526,6 +644,9 @@ export class PGLivenClient {
         break;
       }
       case "patch": {
+        if (sub.version !== undefined && msg.version <= sub.version) {
+          break;
+        }
         this.reconnectAttempts = 0;
         sub.version = msg.version;
         sub.hasAppliedLiveState = true;
@@ -546,13 +667,19 @@ export class PGLivenClient {
       case "resync": {
         sub.version = undefined;
         sub.forceFresh = true;
-        this.sendSubscribe(sub);
+        if (!this.isPaused()) {
+          this.sendSubscribe(sub);
+        }
         break;
       }
       case "error": {
         const liveErr: LiveError = { code: msg.code, message: msg.message };
         if (msg.code === "EXPIRED") {
-          if (sub.renewToken) {
+          if (sub.renewInFlight) {
+            sub.expiredWhileRenewing = true;
+            return;
+          }
+          if (this.resolveRenewer(sub)) {
             void this.attemptRenewAndResubscribe(sub);
             return;
           }
@@ -637,13 +764,23 @@ export class PGLivenClient {
 
     this.postTabPacket({ type: "follower_hello", tabId: this.tabId });
 
-    void locks.request(channelName, () => {
-      if (this.closedPermanently) return;
-      return new Promise<void>((resolve) => {
-        this.releaseTabLock = resolve;
-        this.promoteToLeader();
+    void locks
+      .request(channelName, () => {
+        if (this.closedPermanently) return;
+        return new Promise<void>((resolve) => {
+          this.releaseTabLock = resolve;
+          this.promoteToLeader();
+        });
+      })
+      .catch(() => {
+        // Sandboxed iframe / opaque origin / aborted lock -> fall back cleanly to direct WS!
+        if (this.closedPermanently || this.tabRole !== "follower") return;
+        this.teardownTabBridge();
+        this.tabRole = "direct";
+        if (this.totalActiveSubs() > 0) {
+          this.ensureConnected();
+        }
       });
-    });
   }
 
   private promoteToLeader(): void {
@@ -689,7 +826,7 @@ export class PGLivenClient {
       this.releaseTabLock = null;
       release();
     }
-    this.followerLastSeen.clear();
+    this.followerLastPingSeq.clear();
   }
 
   private postTabPacket(packet: TabBridgePacket): void {
@@ -704,26 +841,35 @@ export class PGLivenClient {
     if (this.followerPingTimer) return;
     this.followerPingTimer = setInterval(() => {
       if (this.tabRole !== "leader" || this.remoteSubs.size === 0) return;
-      const now = Date.now();
-      for (const [tabId, lastSeen] of this.followerLastSeen.entries()) {
-        if (now - lastSeen > 65_000) {
-          this.removeFollowerSubs(tabId);
+      for (const [tabId, seenSeq] of this.followerLastPingSeq.entries()) {
+        if (seenSeq < this.pingSeq) {
+          // Prune stale follower and post `resync` per pruned sub so any frozen/thawed tab
+          // self-heals immediately when it resumes (0 new packet types, immune to timer throttling!).
+          this.removeFollowerSubs(tabId, true);
         }
       }
       if (this.remoteSubs.size > 0) {
+        this.pingSeq += 1;
         this.postTabPacket({ type: "ping", leaderId: this.tabId });
       }
     }, 30_000);
     unrefTimer(this.followerPingTimer as unknown as ReturnType<typeof setTimeout>);
   }
 
-  private removeFollowerSubs(tabId: string): void {
-    this.followerLastSeen.delete(tabId);
+  private removeFollowerSubs(tabId: string, notifyResync = false): void {
+    this.followerLastPingSeq.delete(tabId);
     let removed = false;
     for (const [wireSubId, remote] of this.remoteSubs.entries()) {
       if (remote.tabId === tabId) {
         this.remoteSubs.delete(wireSubId);
         this.sendRawWs({ type: "unsubscribe", subId: wireSubId });
+        if (notifyResync) {
+          this.postTabPacket({
+            type: "server_msg",
+            targetTabId: tabId,
+            msg: { type: "resync", subId: remote.localSubId, reason: "tab_heartbeat_resync" },
+          });
+        }
         removed = true;
       }
     }
@@ -741,13 +887,17 @@ export class PGLivenClient {
     const remote = this.remoteSubs.get(wireSubId);
     if (!remote) return;
     if (msg.type === "subscribed") {
-      remote.version = msg.version;
+      if (remote.version === undefined || msg.version > remote.version) {
+        remote.version = msg.version;
+      }
       remote.forceFresh = false;
     } else if (msg.type === "snapshot" || msg.type === "patch") {
-      remote.version = msg.version;
+      if (remote.version === undefined || msg.version > remote.version) {
+        remote.version = msg.version;
+      }
       remote.hasAppliedLiveState = true;
       remote.forceFresh = false;
-    } else if (msg.type === "error" && msg.code === "REVOKED") {
+    } else if (msg.type === "error" && (msg.code === "REVOKED" || msg.code === "EXPIRED")) {
       this.remoteSubs.delete(wireSubId);
       this.maybeScheduleIdleClose();
     }
@@ -761,7 +911,7 @@ export class PGLivenClient {
     if (this.tabRole === "leader") {
       switch (packet.type) {
         case "follower_hello": {
-          this.followerLastSeen.set(packet.tabId, Date.now());
+          this.followerLastPingSeq.set(packet.tabId, this.pingSeq);
           this.postTabPacket({
             type: "leader_hello",
             leaderId: this.tabId,
@@ -770,15 +920,15 @@ export class PGLivenClient {
           break;
         }
         case "follower_bye": {
-          this.removeFollowerSubs(packet.tabId);
+          this.removeFollowerSubs(packet.tabId, false);
           break;
         }
         case "pong": {
-          this.followerLastSeen.set(packet.tabId, Date.now());
+          this.followerLastPingSeq.set(packet.tabId, this.pingSeq);
           break;
         }
         case "client_msg": {
-          this.followerLastSeen.set(packet.tabId, Date.now());
+          this.followerLastPingSeq.set(packet.tabId, this.pingSeq);
           const m = packet.msg;
           const wireSubId = makeRemoteSubId(packet.tabId, m.subId);
           if (m.type === "subscribe") {
@@ -837,7 +987,7 @@ export class PGLivenClient {
           }
           // Only re-send subscriptions when attaching to a new leader (when the SAME leader
           // reconnects to the server, it already re-subscribes all known `remoteSubs` directly).
-          if (leaderChanged && !this.pausedForVisibility) {
+          if (leaderChanged && !this.isPaused()) {
             for (const sub of this.subs.values()) {
               this.sendSubscribe(sub);
             }
@@ -845,7 +995,7 @@ export class PGLivenClient {
           break;
         }
         case "leader_ws_close": {
-          if (!this.pausedForVisibility) {
+          if (!this.isPaused()) {
             for (const sub of this.subs.values()) {
               if (sub.status !== "revoked") {
                 this.setStatus(sub, "reconnecting");
@@ -861,7 +1011,7 @@ export class PGLivenClient {
           break;
         }
         case "ping": {
-          if (this.subs.size > 0) {
+          if (this.subs.size > 0 && !this.isPaused()) {
             this.postTabPacket({ type: "pong", tabId: this.tabId });
           }
           break;
@@ -879,7 +1029,7 @@ export class PGLivenClient {
       clearTimeout(sub.renewTimer);
       sub.renewTimer = undefined;
     }
-    if (!sub.renewToken) return;
+    if (this.isPaused() || !this.resolveRenewer(sub)) return;
 
     let delayMs: number;
     if (customDelayMs !== undefined) {
@@ -900,12 +1050,36 @@ export class PGLivenClient {
     unrefTimer(sub.renewTimer);
   }
 
+  private isAuthHttpError(err: unknown): err is PGLivenHttpError {
+    return err instanceof PGLivenHttpError && (err.status === 401 || err.status === 403);
+  }
+
+  private handleTerminalRenewError(sub: InternalSub<unknown>, err: unknown): void {
+    if (err instanceof Error) {
+      this.onRenewError?.(err);
+    }
+    if (sub.onExpired) {
+      sub.onExpired();
+      return;
+    }
+    const status = err instanceof PGLivenHttpError ? err.status : undefined;
+    const code =
+      status === 401 ? "UNAUTHORIZED" : status === 403 ? "FORBIDDEN" : "RENEW_FAILED";
+    this.setStatus(sub, "error", {
+      code,
+      message: err instanceof Error ? err.message : "Failed to renew ticket",
+      ...(status !== undefined ? { status } : {}),
+    });
+  }
+
   private async attemptSilentRenew(sub: InternalSub<unknown>): Promise<void> {
-    if (!sub.renewToken || !this.subs.has(sub.subId) || sub.renewInFlight) return;
+    const renewer = this.resolveRenewer(sub);
+    if (!renewer || !this.subs.has(sub.subId) || sub.renewInFlight || this.isPaused()) return;
     sub.renewInFlight = true;
+    sub.expiredWhileRenewing = false;
     try {
       const { liveToken: freshToken, expiresAt } = normalizeRenewResult(
-        await sub.renewToken(sub.token),
+        await renewer(sub.token),
       );
       sub.renewInFlight = false;
       if (!this.subs.has(sub.subId)) return;
@@ -916,28 +1090,45 @@ export class PGLivenClient {
       } else if (sub.expiresAt > 0 && this.fallbackRenewIntervalMs > 0) {
         sub.expiresAt = Date.now() + this.fallbackRenewIntervalMs / 0.7;
       }
-      if (sub.status === "live") {
-        this.send({ type: "renew", subId: sub.subId, token: freshToken });
-      } else {
-        sub.forceFresh = sub.hasAppliedLiveState;
-        this.sendSubscribe(sub);
+      const needResub = sub.expiredWhileRenewing || sub.status !== "live";
+      sub.expiredWhileRenewing = false;
+      if (!this.isPaused()) {
+        if (!needResub) {
+          this.send({ type: "renew", subId: sub.subId, token: freshToken });
+        } else {
+          sub.version = undefined;
+          sub.forceFresh = sub.hasAppliedLiveState;
+          this.sendSubscribe(sub);
+        }
+        this.scheduleRenewal(sub);
       }
-      this.scheduleRenewal(sub);
-    } catch {
+    } catch (err) {
       sub.renewInFlight = false;
-      if (!this.subs.has(sub.subId)) return;
+      const expiredDuring = sub.expiredWhileRenewing;
+      sub.expiredWhileRenewing = false;
+      if (!this.subs.has(sub.subId) || this.isPaused()) return;
+      if (this.isAuthHttpError(err)) {
+        this.handleTerminalRenewError(sub, err);
+        return;
+      }
       sub.renewFailures++;
-      const retryMs = Math.min(30_000, 1_000 * 2 ** Math.min(sub.renewFailures, 5));
-      this.scheduleRenewal(sub, retryMs);
+      if (sub.renewFailures <= 5 && !expiredDuring) {
+        const retryMs = Math.min(30_000, 1_000 * 2 ** Math.min(sub.renewFailures, 5));
+        this.scheduleRenewal(sub, retryMs);
+      } else {
+        this.handleTerminalRenewError(sub, err);
+      }
     }
   }
 
   private async attemptRenewAndResubscribe(sub: InternalSub<unknown>): Promise<void> {
-    if (!sub.renewToken || !this.subs.has(sub.subId) || sub.renewInFlight) return;
+    const renewer = this.resolveRenewer(sub);
+    if (!renewer || !this.subs.has(sub.subId) || sub.renewInFlight || this.isPaused()) return;
     sub.renewInFlight = true;
+    sub.expiredWhileRenewing = false;
     try {
       const { liveToken: freshToken, expiresAt } = normalizeRenewResult(
-        await sub.renewToken(sub.token),
+        await renewer(sub.token),
       );
       sub.renewInFlight = false;
       if (!this.subs.has(sub.subId)) return;
@@ -946,24 +1137,89 @@ export class PGLivenClient {
       if (typeof expiresAt === "number" && expiresAt > Date.now()) {
         sub.expiresAt = expiresAt;
       }
-      sub.version = undefined;
-      sub.forceFresh = sub.hasAppliedLiveState;
-      this.sendSubscribe(sub);
-      this.scheduleRenewal(sub);
+      if (!this.isPaused()) {
+        sub.version = undefined;
+        sub.forceFresh = sub.hasAppliedLiveState;
+        this.sendSubscribe(sub);
+        this.scheduleRenewal(sub);
+      }
     } catch (err) {
       sub.renewInFlight = false;
-      if (!this.subs.has(sub.subId)) return;
+      sub.expiredWhileRenewing = false;
+      if (!this.subs.has(sub.subId) || this.isPaused()) return;
+      if (this.isAuthHttpError(err)) {
+        this.handleTerminalRenewError(sub, err);
+        return;
+      }
       sub.renewFailures++;
-      if (sub.renewFailures <= 4) {
-        const retryMs = Math.min(15_000, 1_000 * 2 ** sub.renewFailures);
+      if (sub.renewFailures <= 3) {
+        const retryMs = Math.min(10_000, 1_000 * 2 ** sub.renewFailures);
         this.setStatus(sub, "reconnecting");
         this.scheduleRenewal(sub, retryMs);
       } else {
-        this.setStatus(sub, "error", {
-          code: "RENEW_FAILED",
-          message: err instanceof Error ? err.message : "Failed to renew ticket",
-        });
+        this.handleTerminalRenewError(sub, err);
       }
+    }
+  }
+
+  private enterPausedState(reason: string): void {
+    for (const sub of this.subs.values()) {
+      if (sub.renewTimer) {
+        clearTimeout(sub.renewTimer);
+        sub.renewTimer = undefined;
+      }
+      this.send({ type: "unsubscribe", subId: sub.subId });
+      this.setStatus(sub, "paused");
+    }
+    if (this.tabRole !== "follower" && this.remoteSubs.size === 0) {
+      this.clearReconnectTimer();
+      if (this.ws) {
+        try {
+          this.ws.close(1000, reason);
+        } catch {
+          // ignore
+        }
+        this.ws = null;
+        this.receivedHello = false;
+      }
+    }
+  }
+
+  private exitPausedState(): void {
+    this.reconnectAttempts = 0;
+    const now = Date.now();
+    const readyToSubscribe: InternalSub<unknown>[] = [];
+
+    for (const sub of this.subs.values()) {
+      if (sub.status === "revoked") continue;
+      this.setStatus(sub, "reconnecting");
+      const nearExpiry = sub.expiresAt > 0 && sub.expiresAt <= now + 10_000;
+      if (nearExpiry) {
+        if (this.resolveRenewer(sub)) {
+          void this.attemptRenewAndResubscribe(sub);
+        } else if (sub.onExpired) {
+          sub.onExpired();
+        } else {
+          readyToSubscribe.push(sub);
+        }
+      } else {
+        this.scheduleRenewal(sub);
+        readyToSubscribe.push(sub);
+      }
+    }
+
+    if (readyToSubscribe.length === 0) return;
+
+    if (this.tabRole === "follower") {
+      for (const sub of readyToSubscribe) {
+        this.sendSubscribe(sub);
+      }
+    } else if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
+      for (const sub of readyToSubscribe) {
+        this.sendSubscribe(sub);
+      }
+    } else {
+      this.ensureConnected();
     }
   }
 
@@ -980,62 +1236,68 @@ export class PGLivenClient {
   }
 
   private attachVisibilityListener(): void {
-    if (this.visibilityPauseMs <= 0 || typeof document === "undefined") return;
-    this.visibilityHandler = () => {
-      if (document.visibilityState === "hidden") {
-        if (this.visibilityTimer) clearTimeout(this.visibilityTimer);
-        this.visibilityTimer = setTimeout(() => {
-          this.visibilityTimer = null;
-          if (this.subs.size === 0) return;
-          this.pausedForVisibility = true;
-          for (const sub of this.subs.values()) {
-            this.send({ type: "unsubscribe", subId: sub.subId });
-            this.setStatus(sub, "paused");
-          }
-          if (this.tabRole !== "follower" && this.remoteSubs.size === 0) {
-            this.clearReconnectTimer();
-            if (this.ws) {
-              try {
-                this.ws.close(1000, "tab hidden idle pause");
-              } catch {
-                // ignore
-              }
-              this.ws = null;
-              this.receivedHello = false;
+    if (
+      this.visibilityPauseMs > 0 &&
+      typeof document !== "undefined" &&
+      typeof document.addEventListener === "function"
+    ) {
+      this.visibilityHandler = () => {
+        if (document.visibilityState === "hidden") {
+          if (this.visibilityTimer) clearTimeout(this.visibilityTimer);
+          this.visibilityTimer = setTimeout(() => {
+            this.visibilityTimer = null;
+            if (this.subs.size === 0 || this.pausedForVisibility) return;
+            const wasPaused = this.isPaused();
+            this.pausedForVisibility = true;
+            if (!wasPaused) {
+              this.enterPausedState("tab hidden idle pause");
             }
+          }, this.visibilityPauseMs);
+        } else {
+          if (this.visibilityTimer) {
+            clearTimeout(this.visibilityTimer);
+            this.visibilityTimer = null;
           }
-        }, this.visibilityPauseMs);
-      } else {
-        if (this.visibilityTimer) {
-          clearTimeout(this.visibilityTimer);
-          this.visibilityTimer = null;
-        }
-        if (this.pausedForVisibility) {
-          this.pausedForVisibility = false;
-          for (const sub of this.subs.values()) {
-            this.setStatus(sub, "reconnecting");
-          }
-          if (this.tabRole === "follower") {
-            for (const sub of this.subs.values()) {
-              this.sendSubscribe(sub);
+          if (this.pausedForVisibility) {
+            this.pausedForVisibility = false;
+            if (!this.isPaused()) {
+              this.exitPausedState();
             }
-          } else if (this.ws && this.ws.readyState === this.wsCtor.OPEN && this.receivedHello) {
-            for (const sub of this.subs.values()) {
-              this.sendSubscribe(sub);
-            }
-          } else {
-            this.ensureConnected();
           }
         }
-      }
-    };
-    document.addEventListener("visibilitychange", this.visibilityHandler);
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
+    }
+
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      this.onlineHandler = () => {
+        if (this.closedPermanently || this.isPaused() || this.tabRole === "follower") return;
+        if (this.totalActiveSubs() > 0 && !this.ws) {
+          this.reconnectAttempts = 0;
+          this.clearReconnectTimer();
+          this.ensureConnected();
+        }
+      };
+      window.addEventListener("online", this.onlineHandler);
+    }
   }
 
   private detachVisibilityListener(): void {
-    if (this.visibilityHandler && typeof document !== "undefined") {
+    if (
+      this.visibilityHandler &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
+    }
+    if (
+      this.onlineHandler &&
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function"
+    ) {
+      window.removeEventListener("online", this.onlineHandler);
+      this.onlineHandler = null;
     }
   }
 
@@ -1097,10 +1359,16 @@ export function getSharedPGLivenClient(options: PGLivenClientOptions): PGLivenCl
   if (!client) {
     client = new PGLivenClient(options);
     sharedClients.set(key, client);
-  } else if (options.renewToken) {
-    client.setDefaultRenewToken(options.renewToken);
-  } else if (options.renewUrl) {
-    client.setDefaultRenewToken(createUrlRenewer(options.renewUrl));
+  } else {
+    client.configure({
+      baseUrl: options.baseUrl,
+      headers: options.headers,
+      credentials: options.credentials,
+      fetch: options.fetch,
+      renewUrl: options.renewUrl,
+      renewToken: options.renewToken,
+      onRenewError: options.onRenewError,
+    });
   }
   return client;
 }

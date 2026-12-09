@@ -1,11 +1,17 @@
 import { BRAND } from "./brand.js";
 import type { RlsContext, TicketPayload } from "./protocol.js";
 
+function asciiBytes(s: string): Uint8Array {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
 const TICKET_VERSION = "v1";
-const HKDF_INFO = new TextEncoder().encode("pgliven-ticket-v1");
-const MASTER_HKDF_SALT = new TextEncoder().encode("pgliven-master-v1");
-const MASTER_TICKET_INFO = new TextEncoder().encode("pgliven-ticket-master-v1");
-const MASTER_ADMIN_INFO = new TextEncoder().encode("pgliven-admin-v1");
+const HKDF_INFO = asciiBytes("pgliven-ticket-v1");
+const MASTER_HKDF_SALT = asciiBytes("pgliven-master-v1");
+const MASTER_TICKET_INFO = asciiBytes("pgliven-ticket-master-v1");
+const MASTER_ADMIN_INFO = asciiBytes("pgliven-admin-v1");
 const SALT_LEN = 16;
 const NONCE_LEN = 12;
 const DEFAULT_TTL_SECS = 900;

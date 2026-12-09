@@ -80,7 +80,6 @@ pub struct Config {
     pub max_query_rows_hard_limit: usize,
     pub max_concurrent_queries: usize,
     pub statement_timeout_ms: u64,
-    pub max_sockets_per_ip: usize,
     pub max_subs_per_socket: usize,
     pub bulk_distinct_key_threshold: usize,
 }
@@ -293,7 +292,6 @@ impl Config {
             max_query_rows_hard_limit,
             max_concurrent_queries: env_parse_with(&get, "PGLIVEN_MAX_CONCURRENT_QUERIES", 32)?,
             statement_timeout_ms: env_parse_with(&get, "PGLIVEN_STATEMENT_TIMEOUT_MS", 5_000)?,
-            max_sockets_per_ip: env_parse_with(&get, "PGLIVEN_MAX_SOCKETS_PER_IP", 100)?,
             max_subs_per_socket: env_parse_with(&get, "PGLIVEN_MAX_SUBS_PER_SOCKET", 64)?,
             bulk_distinct_key_threshold: env_parse_with(&get, "PGLIVEN_BULK_THRESHOLD", 500)?,
         })

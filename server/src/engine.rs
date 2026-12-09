@@ -328,6 +328,21 @@ impl LiveQueryEngine {
         // SLOW PATH (first subscriber for this QueryId):
         // Serialize concurrent first-subscribers for the SAME QueryId via per-QueryId mutex
         // so 50 simultaneous cold subscribers share 1 catalog resolve, 1 describe, 1 QueryEntry, 1 SELECT!
+        struct InitLockCleanup<'a> {
+            locks: &'a DashMap<QueryId, Arc<Mutex<()>>>,
+            query_id: QueryId,
+        }
+        impl Drop for InitLockCleanup<'_> {
+            fn drop(&mut self) {
+                self.locks
+                    .remove_if(&self.query_id, |_, lock| Arc::strong_count(lock) == 1);
+            }
+        }
+        // Declared BEFORE `init_lock` and `_init_guard` so it drops LAST when strong_count == 1!
+        let _init_cleanup = InitLockCleanup {
+            locks: &self.init_locks,
+            query_id: query_id.clone(),
+        };
         let init_lock = self
             .init_locks
             .entry(query_id.clone())
@@ -365,8 +380,23 @@ impl LiveQueryEngine {
         let mut bindings: Vec<(u32, TableBinding)> = Vec::new();
         let mut relids = Vec::new();
 
+        // Count resolved relids so mixed-qualification self-joins (`tasks t1 JOIN public.tasks t2`)
+        // force Wildcard cleanly instead of overwriting `extra_conjuncts` for the same relid!
+        let mut relid_counts: HashMap<u32, usize> = HashMap::new();
+        for (tinfo, _) in &resolved_tables {
+            *relid_counts.entry(tinfo.relid).or_insert(0) += 1;
+        }
+        let mut seen_relids: HashSet<u32> = HashSet::new();
+
         for (tidx, (tinfo, installed_cols)) in resolved_tables.iter().enumerate() {
+            if !seen_relids.insert(tinfo.relid) {
+                continue;
+            }
             relids.push(tinfo.relid);
+            if relid_counts.get(&tinfo.relid).copied().unwrap_or(0) > 1 {
+                bindings.push((tinfo.relid, TableBinding::Wildcard));
+                continue;
+            }
             let mut candidates: Vec<(u8, usize, String, Vec<String>)> = Vec::new();
 
             if let Some(tfilters) = filters_by_table.get(&tidx) {
@@ -1062,20 +1092,29 @@ async fn execute_readonly_standalone(
     // so an error can NEVER return a connection in an aborted transaction to PgPool!
     let result: Result<(Vec<String>, Vec<Vec<Value>>), EngineError> = async {
         if let Some(rls) = &entry.rls {
+            // Fold `role` + all RLS claims into ONE Postgres RTT (instead of 1 + K RTTs per re-query!).
+            let mut settings: Vec<(&str, &str)> = Vec::with_capacity(
+                usize::from(rls.role.is_some()) + rls.claims.len(),
+            );
             if let Some(role) = &rls.role {
-                sqlx::query("SELECT pg_catalog.set_config('role', $1, true)")
-                    .persistent(false)
-                    .bind(role)
-                    .execute(&mut *conn)
-                    .await?;
+                settings.push(("role", role.as_str()));
             }
             for (k, v) in &rls.claims {
-                sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
-                    .persistent(false)
-                    .bind(k)
-                    .bind(v)
-                    .execute(&mut *conn)
-                    .await?;
+                settings.push((k.as_str(), v.as_str()));
+            }
+            if !settings.is_empty() {
+                let mut exprs = Vec::with_capacity(settings.len());
+                for i in 0..settings.len() {
+                    let k_idx = i * 2 + 1;
+                    let v_idx = i * 2 + 2;
+                    exprs.push(format!("pg_catalog.set_config(${k_idx}, ${v_idx}, true)"));
+                }
+                let sql = format!("SELECT {}", exprs.join(", "));
+                let mut q = sqlx::query(&sql).persistent(false);
+                for (k, v) in settings {
+                    q = q.bind(k).bind(v);
+                }
+                q.execute(&mut *conn).await?;
             }
         }
 

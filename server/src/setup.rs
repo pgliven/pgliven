@@ -120,7 +120,7 @@ pub fn table_fn_slug(table: &TableInfo) -> String {
 /// when triggers are already up to date.
 pub fn table_trigger_hash(table: &TableInfo, bulk_threshold: usize) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"pgliven-trg-v3:");
+    hasher.update(b"pgliven-trg-v4:");
     hasher.update(table.schema.as_bytes());
     hasher.update(b".");
     hasher.update(table.name.as_bytes());
@@ -285,11 +285,11 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
         _vals pg_catalog.text[];
         _cnt pg_catalog.int8;
         _rc pg_catalog.int8;
+        _is_bulk pg_catalog.bool := FALSE;
     BEGIN
         IF (SELECT last_value FROM {s}.gate) < pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()))::pg_catalog.int8 THEN
             RETURN NULL;
         END IF;
-        {empty_check}
         {count_check_sql}
         IF _rc = 0 THEN
             RETURN NULL;
@@ -300,22 +300,24 @@ pub fn table_trigger_functions_sql(table: &TableInfo, bulk_threshold: usize) -> 
             RETURN NULL;
         END IF;
 
+        -- Strictly read-only inside BEGIN..EXCEPTION so Postgres assigns 0 subtransaction XIDs
+        -- (avoids PGPROC 64-subXID overflow / SubtransControlLock on batch transactions!).
         BEGIN
             IF _rc = 1 THEN
                 {single_body}
             ELSE
                 {multi_body}
             END IF;
-
-            IF _keys <> '{{}}'::pg_catalog.jsonb OR pg_catalog.cardinality(_unknown) > 0 THEN
-                INSERT INTO {s}.changes (relid, keys, unknown_cols, is_bulk)
-                VALUES (TG_RELID, _keys, CASE WHEN pg_catalog.cardinality(_unknown) > 0 THEN _unknown ELSE NULL END, FALSE);
-            ELSE
-                INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
-            END IF;
         EXCEPTION WHEN OTHERS THEN
-            INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
+            _is_bulk := TRUE;
         END;
+
+        IF NOT _is_bulk AND (_keys <> '{{}}'::pg_catalog.jsonb OR pg_catalog.cardinality(_unknown) > 0) THEN
+            INSERT INTO {s}.changes (relid, keys, unknown_cols, is_bulk)
+            VALUES (TG_RELID, _keys, CASE WHEN pg_catalog.cardinality(_unknown) > 0 THEN _unknown ELSE NULL END, FALSE);
+        ELSE
+            INSERT INTO {s}.changes (relid, is_bulk) VALUES (TG_RELID, TRUE);
+        END IF;
         PERFORM pg_catalog.pg_notify('{s}_wake', '');
         RETURN NULL;
     END;
@@ -703,11 +705,12 @@ pub fn generate_full_install_sql(
         } else {
             format!("ARRAY[{}]::pg_catalog.text[]", cols_arr.join(", "))
         };
+        let regclass_lit = quote_literal(&tbl.qualified_ident());
         out.push_str(&format!(
-            "INSERT INTO {s}.trigger_meta (relid, schema_name, table_name, version_hash, captured_cols) \
-             VALUES ({}::oid, {}, {}, {}, {cols_sql}) \
-             ON CONFLICT (relid) DO UPDATE SET version_hash = EXCLUDED.version_hash, captured_cols = EXCLUDED.captured_cols;\n",
-            tbl.relid,
+            "INSERT INTO {s}.trigger_meta (relid, schema_name, table_name, version_hash, captured_cols, installed_at) \
+             VALUES ({regclass_lit}::pg_catalog.regclass::pg_catalog.oid, {}, {}, {}, {cols_sql}, pg_catalog.now()) \
+             ON CONFLICT (relid) DO UPDATE SET schema_name = EXCLUDED.schema_name, table_name = EXCLUDED.table_name, \
+             version_hash = EXCLUDED.version_hash, captured_cols = EXCLUDED.captured_cols, installed_at = pg_catalog.now();\n",
             quote_literal(&tbl.schema),
             quote_literal(&tbl.name),
             quote_literal(&hash),

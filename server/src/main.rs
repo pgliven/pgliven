@@ -342,6 +342,7 @@ async fn connect_pg_pool(url: &str, max_connections: u32) -> Result<sqlx::PgPool
     Ok(PgPoolOptions::new()
         .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(15))
+        .idle_timeout(Some(Duration::from_secs(30)))
         .connect_lazy_with(opts))
 }
 

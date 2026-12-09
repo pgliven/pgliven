@@ -74,23 +74,33 @@ impl RevocationStore {
             }
         };
 
-        let count = rows.len();
+        let mut changed = 0usize;
         for r in rows {
             let tag: String = r.try_get("tag")?;
             let revoked_before: i64 = r.try_get("revoked_before")?;
             let expires_at: i64 = r.try_get("expires_at")?;
+            let mut updated = false;
             self.entries
                 .entry(tag)
                 .and_modify(|(prev_rb, prev_exp)| {
-                    *prev_rb = (*prev_rb).max(revoked_before);
-                    *prev_exp = (*prev_exp).max(expires_at);
+                    if revoked_before > *prev_rb || expires_at > *prev_exp {
+                        *prev_rb = (*prev_rb).max(revoked_before);
+                        *prev_exp = (*prev_exp).max(expires_at);
+                        updated = true;
+                    }
                 })
-                .or_insert((revoked_before, expires_at));
+                .or_insert_with(|| {
+                    updated = true;
+                    (revoked_before, expires_at)
+                });
+            if updated {
+                changed += 1;
+            }
         }
 
         // Evict expired local entries.
         self.entries.retain(|_, (_, exp)| *exp > now);
-        Ok(count)
+        Ok(changed)
     }
 
     /// Persists revocations durably and updates the in-memory denylist immediately.
@@ -177,6 +187,7 @@ pub struct TriggerInbox {
     active_subs_hint: AtomicUsize,
     gate_epoch: AtomicU64,
     gate_lock: Mutex<()>,
+    gate_expires_at: Mutex<Option<Instant>>,
     zero_since: Mutex<Option<Instant>>,
     poke_notify: Arc<Notify>,
 }
@@ -194,6 +205,7 @@ impl TriggerInbox {
             active_subs_hint: AtomicUsize::new(0),
             gate_epoch: AtomicU64::new(0),
             gate_lock: Mutex::new(()),
+            gate_expires_at: Mutex::new(None),
             zero_since: Mutex::new(None),
             poke_notify: Arc::new(Notify::new()),
         }
@@ -314,6 +326,8 @@ impl TriggerInbox {
 
         let was_closed_or_lapsed = !self.gate_open.load(Ordering::Acquire) || old_val < db_now;
         self.gate_open.store(true, Ordering::Release);
+        *self.gate_expires_at.lock().await =
+            Some(Instant::now() + Duration::from_secs(self.lease_ttl_secs));
         if was_closed_or_lapsed {
             self.gate_epoch.fetch_add(1, Ordering::AcqRel);
             debug!(old_val, db_now, new_expiry, "opened non-transactional gate");
@@ -332,6 +346,19 @@ impl TriggerInbox {
     }
 
     async fn close_gate_locked(&self) -> Result<(), sqlx::Error> {
+        let already_expired = self
+            .gate_expires_at
+            .lock()
+            .await
+            .is_some_and(|exp| Instant::now() >= exp);
+        if already_expired {
+            // Gate TTL already elapsed in Postgres; flip local flag with 0 DB queries so
+            // serverless DBs (Neon) aren't woken just to write `setval(0)`!
+            self.gate_open.store(false, Ordering::Release);
+            *self.gate_expires_at.lock().await = None;
+            info!("marked idle gate closed locally (TTL already elapsed; 0 DB queries)");
+            return Ok(());
+        }
         let s = brand::SCHEMA_NAME;
         let mut conn = self.pool.acquire().await?;
         sqlx::Executor::execute(
@@ -340,6 +367,7 @@ impl TriggerInbox {
         )
         .await?;
         self.gate_open.store(false, Ordering::Release);
+        *self.gate_expires_at.lock().await = None;
         info!("closed global gate after idle cooldown (0 active subscribers)");
         Ok(())
     }
@@ -441,6 +469,8 @@ impl TriggerInbox {
         }
 
         self.gate_open.store(true, Ordering::Release);
+        *self.gate_expires_at.lock().await =
+            Some(Instant::now() + Duration::from_secs(self.lease_ttl_secs));
         Ok(true)
     }
 

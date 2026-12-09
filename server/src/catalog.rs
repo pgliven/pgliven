@@ -233,7 +233,31 @@ pub async fn resolve_table_spec(pool: &PgPool, spec: &str) -> Result<TableInfo, 
     }
 }
 
-/// Normalizes a bound parameter text value through Postgres for a specific column type
+/// Fast local normalization for built-in Postgres types (0 DB RTTs!), returning `None`
+/// to fall back to Postgres for enums, `bpchar`, or non-ISO date inputs.
+fn try_normalize_builtin_locally(pg_type: &str, raw: &str) -> Option<String> {
+    let t = raw.trim();
+    match pg_type {
+        "text" | "varchar" | "name" => Some(raw.to_string()),
+        "int2" => t.parse::<i16>().ok().map(|v| v.to_string()),
+        "int4" => t.parse::<i32>().ok().map(|v| v.to_string()),
+        "int8" => t.parse::<i64>().ok().map(|v| v.to_string()),
+        "bool" => match t.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "y" | "on" => Some("true".to_string()),
+            "false" | "f" | "0" | "no" | "n" | "off" => Some("false".to_string()),
+            _ => None,
+        },
+        "uuid" => uuid::Uuid::parse_str(t)
+            .ok()
+            .map(|u| u.hyphenated().to_string()),
+        "date" => chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+            .ok()
+            .map(|d| d.format("%Y-%m-%d").to_string()),
+        _ => None,
+    }
+}
+
+/// Normalizes a bound parameter text value for a specific column type
 /// so that e.g. uppercase UUIDs match Postgres's canonical lowercase `::text` output
 /// and `date` values always use ISO `YYYY-MM-DD` regardless of session `DateStyle`.
 pub async fn normalize_param_for_type(
@@ -241,6 +265,9 @@ pub async fn normalize_param_for_type(
     pg_type: &str,
     raw_value: &str,
 ) -> Result<String, CatalogError> {
+    if let Some(local) = try_normalize_builtin_locally(pg_type, raw_value) {
+        return Ok(local);
+    }
     let cast_sql = if pg_type.eq_ignore_ascii_case("date") {
         "SELECT pg_catalog.to_char(($1::pg_catalog.text)::pg_catalog.date, 'YYYY-MM-DD') AS norm"
             .to_string()

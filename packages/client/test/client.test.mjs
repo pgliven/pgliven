@@ -1,13 +1,66 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createPGLivenClient, normalizeWsUrl } from "../dist/index.js";
+import {
+  createPGLivenClient,
+  executePGLivenFetch,
+  normalizeWsUrl,
+  PGLivenHttpError,
+} from "../dist/index.js";
 
-test("normalizeWsUrl converts http/https and appends /ws cleanly", () => {
+test("normalizeWsUrl converts http/https, appends /ws, and preserves query strings", () => {
   assert.equal(normalizeWsUrl("http://localhost:4400"), "ws://localhost:4400/ws");
   assert.equal(normalizeWsUrl("https://live.example.com/"), "wss://live.example.com/ws");
   assert.equal(normalizeWsUrl("wss://live.example.com/ws"), "wss://live.example.com/ws");
   assert.equal(normalizeWsUrl("ws://127.0.0.1:4400/ws/"), "ws://127.0.0.1:4400/ws");
+  assert.equal(
+    normalizeWsUrl("https://live.example.com/ws?v=1"),
+    "wss://live.example.com/ws?v=1",
+  );
+  assert.equal(
+    normalizeWsUrl("https://live.example.com?v=1"),
+    "wss://live.example.com/ws?v=1",
+  );
+});
+
+test("executePGLivenFetch supports baseUrl, async Bearer headers, custom fetch without clobbering credentials, and typed 401 errors", async () => {
+  const seen = [];
+  const customFetch = async (url, init) => {
+    seen.push({ url, init });
+    if (String(url).includes("/unauth")) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  // When credentials is omitted, RequestInit MUST NOT include credentials (preserves custom fetch defaults!)
+  await executePGLivenFetch(
+    "/api/tasks",
+    {
+      baseUrl: "https://api.example.com/",
+      headers: async () => ({ Authorization: "Bearer tok-123" }),
+      fetch: customFetch,
+    },
+    { method: "POST", defaultContentType: "application/json", body: "{}" },
+  );
+  assert.equal(seen[0].url, "https://api.example.com/api/tasks");
+  assert.equal("credentials" in seen[0].init, false);
+  assert.equal(seen[0].init.headers.get("authorization"), "Bearer tok-123");
+  assert.equal(seen[0].init.headers.get("content-type"), "application/json");
+
+  // When credentials is explicitly set (e.g. cross-origin Vite SPA), forward it
+  await executePGLivenFetch("/api/tasks", {
+    baseUrl: "https://api.example.com",
+    credentials: "include",
+    fetch: customFetch,
+  });
+  assert.equal(seen[1].init.credentials, "include");
+
+  // 401 throws PGLivenHttpError with numeric status
+  await assert.rejects(
+    executePGLivenFetch("/api/unauth", { baseUrl: "https://api.example.com", fetch: customFetch }),
+    (err) => err instanceof PGLivenHttpError && err.status === 401,
+  );
 });
 
 function createMockTabEnvironment() {
@@ -174,4 +227,82 @@ test("multi-tab sharing multiplexes leader + follower over 1 WebSocket and fails
   sub1.unsubscribe();
   sub2.unsubscribe();
   tab2.close();
+});
+
+test("stale patches <= sub.version are ignored and 401 renew stops retrying and triggers onExpired", async () => {
+  const { MockWebSocket, sockets } = createMockTabEnvironment();
+  let expiredCalls = 0;
+  let renewCalls = 0;
+
+  const client = createPGLivenClient({
+    url: "https://live.example.com",
+    sharedTab: false,
+    visibilityPauseMs: 0,
+    closeLingerMs: 0,
+    WebSocket: MockWebSocket,
+    renewUrl: "/api/pgliven/renew",
+    baseUrl: "https://api.example.com",
+    fetch: async () => {
+      renewCalls++;
+      return new Response("Unauthorized", { status: 401 });
+    },
+  });
+
+  const sub = client.subscribe(makeEnvelope("tok-1", "Init"), {
+    onExpired: () => {
+      expiredCalls++;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const ws = sockets[0];
+  const subMsg = ws.sent.find((m) => m.type === "subscribe");
+
+  // Server sends Snapshot(v12) = [Y, A, X]
+  ws.emit("message", {
+    data: JSON.stringify({
+      type: "snapshot",
+      subId: subMsg.subId,
+      version: 12,
+      rows: [
+        [3, "Y"],
+        [1, "A"],
+        [2, "X"],
+      ],
+    }),
+  });
+  // Stale Patch(v11) tries to move X to index 1 -> MUST be ignored!
+  ws.emit("message", {
+    data: JSON.stringify({
+      type: "patch",
+      subId: subMsg.subId,
+      version: 11,
+      ops: [{ op: "upsert", key: ["2"], row: [2, "X"], index: 1 }],
+    }),
+  });
+  assert.deepEqual(
+    sub.getData().map((r) => r.title),
+    ["Y", "A", "X"],
+    "stale patch <= snapshot version must not corrupt row order",
+  );
+
+  // Server sends EXPIRED -> renew hits 401 -> stops immediately after 1 call & invokes onExpired fallback!
+  ws.emit("message", {
+    data: JSON.stringify({
+      type: "error",
+      subId: subMsg.subId,
+      code: "EXPIRED",
+      message: "expired",
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(renewCalls, 1, "401 must not retry in a loop");
+  assert.equal(expiredCalls, 1, "failed renewal must fall back to onExpired refetch");
+
+  // pause() / resume() transitions status cleanly
+  client.pause();
+  assert.equal(sub.getStatus(), "paused");
+  client.resume();
+  assert.equal(sub.getStatus(), "reconnecting");
+
+  client.close();
 });

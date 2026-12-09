@@ -60,6 +60,8 @@ pub enum QueryEvent {
 pub struct EncodedQueryEvent {
     /// Message `"type"` literal (`"snapshot"`, `"patch"`, or `"resync"`).
     pub msg_type: &'static str,
+    /// Monotonic query version (`Some(v)` for snapshot/patch, `None` for resync).
+    pub version: Option<u64>,
     /// Pre-serialized JSON tail starting with `,` and ending with `}`, e.g.
     /// `,"version":42,"ops":[...]}`.
     pub json_tail: Arc<str>,
@@ -73,6 +75,7 @@ impl EncodedQueryEvent {
                 let tail = format!(r#","version":{version},"rows":{rows_json}}}"#);
                 Self {
                     msg_type: "snapshot",
+                    version: Some(*version),
                     json_tail: Arc::from(tail),
                 }
             }
@@ -81,6 +84,7 @@ impl EncodedQueryEvent {
                 let tail = format!(r#","version":{version},"ops":{ops_json}}}"#);
                 Self {
                     msg_type: "patch",
+                    version: Some(*version),
                     json_tail: Arc::from(tail),
                 }
             }
@@ -89,6 +93,7 @@ impl EncodedQueryEvent {
                 let tail = format!(r#","reason":{reason_json}}}"#);
                 Self {
                     msg_type: "resync",
+                    version: None,
                     json_tail: Arc::from(tail),
                 }
             }

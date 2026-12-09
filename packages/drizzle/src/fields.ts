@@ -4,6 +4,20 @@ const SYM_IS_TABLE = Symbol.for("drizzle:IsDrizzleTable");
 const SYM_COLUMNS = Symbol.for("drizzle:Columns");
 const SYM_EXTRA_CONFIG_BUILDER = Symbol.for("drizzle:ExtraConfigBuilder");
 const SYM_TABLE_NAME = Symbol.for("drizzle:Name");
+const SYM_ENTITY_KIND = Symbol.for("drizzle:entityKind");
+
+function getEntityKind(val: unknown): string | undefined {
+  if (!val || typeof val !== "object") return undefined;
+  const ctor = (val as { constructor?: unknown }).constructor;
+  if (!ctor || (typeof ctor !== "function" && typeof ctor !== "object")) return undefined;
+  const kind = (ctor as Record<symbol, unknown>)[SYM_ENTITY_KIND];
+  return typeof kind === "string" ? kind : undefined;
+}
+
+const IDENTITY_ARROW_RE =
+  /^(?:\(\s*([A-Za-z_$][\w$]*)\s*\)|([A-Za-z_$][\w$]*))\s*=>\s*(?:\{\s*(?:["']use strict["']\s*;\s*)?return(?:\s+\1\2|\s*\(\s*\1\2\s*\))\s*;?\s*\}|\(\s*\1\2\s*\)|\1\2)$/;
+const IDENTITY_FN_RE =
+  /^(?:function(?:\s+[A-Za-z_$][\w$]*)?|[A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*(?:["']use strict["']\s*;\s*)?return(?:\s+\1|\s*\(\s*\1\s*\))\s*;?\s*\}$/;
 
 /** Minimal structural shape of a Drizzle `PgColumn` entry. */
 interface DrizzleColumnLike {
@@ -114,8 +128,15 @@ function inferColumnJsMode(col: DrizzleColumnLike): ColumnDescriptor["jsMode"] {
     }
     return "date";
   }
-  if (col.columnType === "PgBigInt53" || col.dataType === "number") {
-    return col.columnType === "PgBigInt53" ? "number" : "default";
+  if (
+    col.columnType === "PgBigInt53" ||
+    col.columnType === "PgBigSerial53" ||
+    col.columnType === "PgNumericNumber"
+  ) {
+    return "number";
+  }
+  if (col.dataType === "number") {
+    return "default";
   }
   if (col.columnType === "PgBigInt64" || col.dataType === "bigint") {
     return "bigint";
@@ -137,10 +158,11 @@ function inferSqlExprJsMode(
   if (fn === BigInt) {
     return "bigint";
   }
-  // Drizzle's built-in noopDecoder returns its argument unchanged: detect by function name/source.
+  // Drizzle's built-in noopDecoder returns its argument unchanged; match minification-safe identity forms
+  // without invoking unknown user `.mapWith()` decoders.
   if (typeof fn === "function") {
-    const src = Function.prototype.toString.call(fn).replace(/\s+/g, " ");
-    if (src.includes("return value") || src.includes("=> value")) {
+    const src = Function.prototype.toString.call(fn).trim();
+    if (IDENTITY_ARROW_RE.test(src) || IDENTITY_FN_RE.test(src)) {
       return "default";
     }
     throw new Error(
@@ -169,11 +191,19 @@ function getCompositePkColumns(table: unknown): Set<unknown> {
         item &&
         typeof item === "object" &&
         "columns" in item &&
-        Array.isArray((item as { columns?: unknown }).columns) &&
-        (item as { constructor?: { name?: string } }).constructor?.name === "PrimaryKeyBuilder"
+        Array.isArray((item as { columns?: unknown }).columns)
       ) {
-        for (const col of (item as { columns: unknown[] }).columns) {
-          pks.add(col);
+        const kind = getEntityKind(item);
+        const isPkBuilder =
+          kind === "PgPrimaryKeyBuilder" ||
+          kind === "PrimaryKeyBuilder" ||
+          (kind === undefined &&
+            (item as { constructor?: { name?: string } }).constructor?.name ===
+              "PrimaryKeyBuilder");
+        if (isPkBuilder) {
+          for (const col of (item as { columns: unknown[] }).columns) {
+            pks.add(col);
+          }
         }
       }
     }
@@ -188,8 +218,11 @@ function resolveRelationMode(
   relKey: string,
 ): "one" | "many" {
   const rel = tableConfig?.relations?.[relKey];
-  const ctorName = rel?.constructor?.name ?? "";
-  if (ctorName === "One") return "one";
+  if (!rel || typeof rel !== "object") return "many";
+  const kind = getEntityKind(rel);
+  if (kind === "One") return "one";
+  if (kind === "Many") return "many";
+  if ("isNullable" in rel || rel.constructor?.name === "One") return "one";
   return "many";
 }
 
