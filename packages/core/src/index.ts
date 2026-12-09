@@ -34,6 +34,36 @@ export type {
   WireLiveQueryEnvelope,
 } from "./protocol.js";
 export {
+  createRenewAdapter,
+  createRenewHandlers,
+  eventRenewAdapter,
+  executeRenewRequest,
+  fastifyRenewAdapter,
+  fetchRenewAdapter,
+  honoRenewAdapter,
+  MAX_RENEW_BODY_BYTES,
+  nodeRenewAdapter,
+} from "./route.js";
+export type {
+  FastifyReplyLike,
+  FastifyRequestLike,
+  HonoContextLike,
+  NodeReqLike,
+  NodeResLike,
+  RenewAuthorizeContext,
+  RenewAuthorizeDecision,
+  RenewErrorBody,
+  RenewErrorCode,
+  RenewFrameworkAdapter,
+  RenewHandlerFactory,
+  RenewHandlerOptions,
+  RenewHttpResult,
+  RenewHttpStatus,
+  RenewRawInput,
+  RenewSuccessBody,
+  RequestEventLike,
+} from "./route.js";
+export {
   createPGLivenServer,
   decryptTicket,
   deriveMasterSecretKeys,
@@ -47,5 +77,6 @@ export type {
   PGLivenServerClient,
   PGLivenServerConfig,
   PokeOptions,
+  RenewAuthorizationOverride,
   RenewOptions,
 } from "./ticket.js";

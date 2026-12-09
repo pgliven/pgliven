@@ -6,6 +6,7 @@ import {
   type PGLivenServerClient,
   type PGLivenServerConfig,
   type PokeOptions,
+  type RenewHandlerFactory,
   type RenewOptions,
 } from "@pgliven/core";
 import type { Pool } from "pg";
@@ -28,7 +29,18 @@ export {
   runLivePgQuery,
   wrapPgPool,
 };
-export { toLiveResponse, toWireEnvelope } from "@pgliven/core";
+export {
+  createRenewAdapter,
+  createRenewHandlers,
+  eventRenewAdapter,
+  executeRenewRequest,
+  fastifyRenewAdapter,
+  fetchRenewAdapter,
+  honoRenewAdapter,
+  nodeRenewAdapter,
+  toLiveResponse,
+  toWireEnvelope,
+} from "@pgliven/core";
 export type {
   CanonicalExecOptions,
   CanonicalExecResult,
@@ -39,7 +51,24 @@ export type {
 export type {
   AnyLiveQueryEnvelope,
   ColumnDescriptor,
+  FastifyReplyLike,
+  FastifyRequestLike,
+  HonoContextLike,
   LiveQueryEnvelope,
+  NodeReqLike,
+  NodeResLike,
+  RenewAuthorizeContext,
+  RenewAuthorizeDecision,
+  RenewErrorBody,
+  RenewErrorCode,
+  RenewFrameworkAdapter,
+  RenewHandlerFactory,
+  RenewHandlerOptions,
+  RenewHttpResult,
+  RenewHttpStatus,
+  RenewRawInput,
+  RenewSuccessBody,
+  RequestEventLike,
   RlsContext,
   WireLiveQueryEnvelope,
 } from "@pgliven/core";
@@ -64,6 +93,16 @@ export interface PGLivenClient {
   poke(opts?: PokeOptions): Promise<void>;
   renew(oldToken: string, opts?: RenewOptions): Promise<string>;
   renewWithMeta(oldToken: string, opts?: RenewOptions): Promise<{ liveToken: string; expiresAt: number }>;
+  /**
+   * Drop-in HTTP route helper for `POST /api/pgliven/renew`:
+   * - `pgliven.renewHandler(opts)` -> Web Fetch API (`Next.js App Router`, `Vite+`, `TanStack Start`, `Workers`, `Bun`, `Deno`)
+   * - `pgliven.renewHandler.hono(opts)` -> native Hono `(c) => Response`
+   * - `pgliven.renewHandler.node(opts)` -> native Node `http` / Express / Next.js Pages Router `(req, res) => void`
+   * - `pgliven.renewHandler.fastify(opts)` -> native Fastify `(request, reply) => ...`
+   * - `pgliven.renewHandler.event(opts)` -> SvelteKit / Astro / React Router / Remix `({ request }) => Response`
+   * - `pgliven.renewHandler.custom(adapter, opts)` -> plug in any custom `RenewFrameworkAdapter`
+   */
+  readonly renewHandler: RenewHandlerFactory;
   revoke(tags: string[], ttlSecs?: number): Promise<void>;
 }
 
@@ -114,6 +153,7 @@ export function createPGLiven(poolOrConfig: Pool | PGLivenConfig = {}): PGLivenC
     poke: (opts) => server.poke(opts),
     renew: (oldToken, opts) => server.renew(oldToken, opts),
     renewWithMeta: (oldToken, opts) => server.renewWithMeta(oldToken, opts),
+    renewHandler: server.renewHandler,
     revoke: (tags, ttlSecs) => server.revoke(tags, ttlSecs),
   };
 }

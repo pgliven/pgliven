@@ -1,5 +1,6 @@
 import { BRAND } from "./brand.js";
 import type { RlsContext, TicketPayload } from "./protocol.js";
+import { createRenewHandlers, type RenewHandlerFactory } from "./route.js";
 
 function asciiBytes(s: string): Uint8Array {
   const out = new Uint8Array(s.length);
@@ -92,15 +93,25 @@ export interface PokeOptions {
   timeoutMs?: number;
 }
 
+export interface RenewAuthorizationOverride {
+  allow?: boolean;
+  rls?: RlsContext;
+  tags?: string[];
+  ttlSecs?: number;
+}
+
 export interface RenewOptions {
   ttlSecs?: number;
   tags?: string[];
   rls?: RlsContext;
   /**
    * Optional authorization guard invoked with the decrypted ticket payload before minting a renewal.
-   * Return `false` (or throw) to reject renewal for a kicked/unauthorized user.
+   * Return `false` (or throw) to reject renewal for a kicked/unauthorized user, or return an object
+   * `{ allow?: boolean; rls?; tags?; ttlSecs? }` to refresh ticket metadata dynamically.
    */
-  authorize?: (payload: TicketPayload) => boolean | Promise<boolean>;
+  authorize?: (
+    payload: TicketPayload,
+  ) => boolean | RenewAuthorizationOverride | Promise<boolean | RenewAuthorizationOverride>;
   /** Override max seconds past expiry allowed for renewal (default 300s). */
   maxExpiredGraceSecs?: number;
 }
@@ -386,6 +397,16 @@ export interface PGLivenServerClient {
   /** Same as `renew()`, returning `{ liveToken, expiresAt }` for accurate client scheduling. */
   renewWithMeta(oldToken: string, opts?: RenewOptions): Promise<{ liveToken: string; expiresAt: number }>;
   /**
+   * Drop-in HTTP route helper for `POST /api/pgliven/renew`:
+   * - `renewHandler(opts)` -> Web Fetch API (`Next.js App Router`, `Vite+`, `TanStack Start`, `Workers`, `Bun`, `Deno`)
+   * - `renewHandler.hono(opts)` -> native Hono `(c) => Response`
+   * - `renewHandler.node(opts)` -> native Node `http` / Express / Next.js Pages Router `(req, res) => void`
+   * - `renewHandler.fastify(opts)` -> native Fastify `(request, reply) => ...`
+   * - `renewHandler.event(opts)` -> SvelteKit / Astro / React Router / Remix `({ request }) => Response`
+   * - `renewHandler.custom(adapter, opts)` -> plug in any custom `RenewFrameworkAdapter`
+   */
+  readonly renewHandler: RenewHandlerFactory;
+  /**
    * Non-blocking wake nudge (`POST /poke`). Safe to fire-and-forget; polling floor is always the backstop.
    */
   poke(opts?: PokeOptions): Promise<void>;
@@ -529,10 +550,21 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
   ): Promise<{ liveToken: string; expiresAt: number }> {
     const grace = opts?.maxExpiredGraceSecs ?? defaultRenewGraceSecs;
     const existing = await verifyTicket(oldToken, { maxExpiredGraceSecs: grace });
+    let effectiveRls = opts?.rls;
+    let effectiveTags = opts?.tags;
+    let effectiveTtlSecs = opts?.ttlSecs;
     if (opts?.authorize) {
-      const allowed = await opts.authorize(existing);
-      if (!allowed) {
+      const decision = await opts.authorize(existing);
+      if (decision === false) {
         throw new Error("Ticket renewal unauthorized");
+      }
+      if (decision && typeof decision === "object") {
+        if (decision.allow === false) {
+          throw new Error("Ticket renewal unauthorized");
+        }
+        if (decision.rls !== undefined) effectiveRls = decision.rls;
+        if (decision.tags !== undefined) effectiveTags = decision.tags;
+        if (decision.ttlSecs !== undefined) effectiveTtlSecs = decision.ttlSecs;
       }
     }
     const origIat =
@@ -542,14 +574,14 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
       throw new Error("Ticket session exceeded max age; refetch required");
     }
     const remainingSessionSecs = maxSessionAgeSecs - (now - origIat);
-    const requestedTtl = opts?.ttlSecs ?? defaultTtlSecs;
+    const requestedTtl = effectiveTtlSecs ?? defaultTtlSecs;
     const boundedTtl = Math.max(10, Math.min(requestedTtl, remainingSessionSecs));
     const { token, expiresAt } = await createTicketWithMeta({
       sql: existing.sql,
       params: existing.params,
       pk: existing.pk,
-      rls: opts?.rls ?? existing.rls,
-      tags: opts?.tags ?? existing.tags,
+      rls: effectiveRls ?? existing.rls,
+      tags: effectiveTags ?? existing.tags,
       ...(existing.max_rows !== undefined ? { maxRows: existing.max_rows } : {}),
       ttlSecs: boundedTtl,
       origIat,
@@ -635,6 +667,8 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
     }
   }
 
+  const renewHandler = createRenewHandlers({ renewWithMeta });
+
   return {
     url: baseUrl,
     publicUrl,
@@ -643,6 +677,7 @@ export function createPGLivenServer(config: PGLivenServerConfig = {}): PGLivenSe
     verifyTicket,
     renew,
     renewWithMeta,
+    renewHandler,
     poke,
     revoke,
   };
